@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import {
   VIRTUAL_INK_ORDER,
   type VirtualInkColor,
+  type WorkspaceMode,
 } from '../types/whiteboard';
 
 export interface UseKeyboardShortcutsOptions {
@@ -9,6 +10,10 @@ export interface UseKeyboardShortcutsOptions {
   onSelectInkColor: (color: VirtualInkColor) => void;
   onClearPage: () => void;
   onToggleTextMode: () => void;
+  workspaceMode: WorkspaceMode;
+  onPrevSlide: () => void;
+  onNextSlide: () => void;
+  onClearReveal: () => void;
   enabled?: boolean;
 }
 
@@ -28,6 +33,10 @@ export function useKeyboardShortcuts({
   onSelectInkColor,
   onClearPage,
   onToggleTextMode,
+  workspaceMode,
+  onPrevSlide,
+  onNextSlide,
+  onClearReveal,
   enabled = true,
 }: UseKeyboardShortcutsOptions): void {
   useEffect(() => {
@@ -75,6 +84,21 @@ export function useKeyboardShortcuts({
         case 'T':
           onToggleTextMode();
           break;
+        case 'ArrowLeft':
+          if (workspaceMode === 'slides') {
+            event.preventDefault();
+            onPrevSlide();
+          }
+          break;
+        case 'ArrowRight':
+          if (workspaceMode === 'slides') {
+            event.preventDefault();
+            onNextSlide();
+          }
+          break;
+        case 'Escape':
+          onClearReveal();
+          break;
         default:
           break;
       }
@@ -84,5 +108,15 @@ export function useKeyboardShortcuts({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [activeInkColor, onSelectInkColor, onClearPage, onToggleTextMode, enabled]);
+  }, [
+    activeInkColor,
+    onSelectInkColor,
+    onClearPage,
+    onToggleTextMode,
+    workspaceMode,
+    onPrevSlide,
+    onNextSlide,
+    onClearReveal,
+    enabled,
+  ]);
 }

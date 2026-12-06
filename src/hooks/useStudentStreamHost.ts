@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import type { SlideFitMode } from '../types/whiteboard';
 
 export const STUDENT_SYNC_CHANNEL = 'tutoring-whiteboard:student-sync';
 
-export interface StudentSyncMessage {
-  type: 'student-ready' | 'stream-ready';
-}
+export type StudentSyncMessage =
+  | { type: 'student-ready' }
+  | { type: 'stream-ready' }
+  | {
+      type: 'slide-layout';
+      slideFitMode: SlideFitMode;
+      scrollTopRatio: number;
+    };
 
 export interface WhiteboardHostWindow extends Window {
   __getWhiteboardStream?: () => MediaStream | null;
@@ -13,14 +19,24 @@ export interface WhiteboardHostWindow extends Window {
 export interface UseStudentStreamHostOptions {
   canvasRef: RefObject<HTMLCanvasElement>;
   isReady: boolean;
+  slideFitMode: SlideFitMode;
+  scrollTopRatio: number;
 }
 
 export function useStudentStreamHost({
   canvasRef,
   isReady,
+  slideFitMode,
+  scrollTopRatio,
 }: UseStudentStreamHostOptions): { openStudentWindow: () => void } {
   const streamRef = useRef<MediaStream | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const layoutRef = useRef<{
+    slideFitMode: SlideFitMode;
+    scrollTopRatio: number;
+  }>({ slideFitMode, scrollTopRatio });
+
+  layoutRef.current = { slideFitMode, scrollTopRatio };
 
   useEffect(() => {
     const hostWindow = window as WhiteboardHostWindow;
@@ -34,8 +50,17 @@ export function useStudentStreamHost({
 
     if (channel) {
       channel.onmessage = (event: MessageEvent<StudentSyncMessage>) => {
-        if (event.data?.type === 'student-ready' && streamRef.current) {
-          channel.postMessage({ type: 'stream-ready' } satisfies StudentSyncMessage);
+        if (event.data?.type === 'student-ready') {
+          if (streamRef.current) {
+            channel.postMessage({
+              type: 'stream-ready',
+            } satisfies StudentSyncMessage);
+          }
+          channel.postMessage({
+            type: 'slide-layout',
+            slideFitMode: layoutRef.current.slideFitMode,
+            scrollTopRatio: layoutRef.current.scrollTopRatio,
+          } satisfies StudentSyncMessage);
         }
       };
     }
@@ -68,9 +93,21 @@ export function useStudentStreamHost({
     } satisfies StudentSyncMessage);
   }, [canvasRef, isReady]);
 
+  useEffect(() => {
+    channelRef.current?.postMessage({
+      type: 'slide-layout',
+      slideFitMode,
+      scrollTopRatio,
+    } satisfies StudentSyncMessage);
+  }, [slideFitMode, scrollTopRatio]);
+
   const openStudentWindow = useCallback(() => {
     const canvas = canvasRef.current;
-    if (canvas && !streamRef.current && typeof canvas.captureStream === 'function') {
+    if (
+      canvas &&
+      !streamRef.current &&
+      typeof canvas.captureStream === 'function'
+    ) {
       streamRef.current = canvas.captureStream(30);
     }
 

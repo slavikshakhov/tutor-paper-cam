@@ -6,6 +6,7 @@ import {
   type CornerPoints,
   type InkColor,
   type ProcessingSettings,
+  type RevealRect,
   type RotationAngle,
   type TextBoxAnnotation,
   type TextSegment,
@@ -23,6 +24,11 @@ const CONTRAST_BETA = -10;
 const PAPER_WHITE_THRESHOLD = 248;
 const ERODE_ACTIVATION_THRESHOLD = 35;
 const STABILITY_FRAME_THRESHOLD = 6;
+const CLEAR_FRAME_THRESHOLD = 10;
+const SHIFT_SEARCH_RADIUS_PX = 12;
+const SHIFT_TEMPLATE_MARGIN_PX = 32;
+const SHIFT_MIN_PIXELS = 100;
+const SHIFT_MIN_CORRELATION = 0.35;
 const MOTION_DIFF_THRESHOLD = 20;
 const GLOBAL_MOTION_FREEZE_RATIO = 0.015;
 const MAX_INK_BLOB_AREA = 3500;
@@ -31,6 +37,7 @@ const EDGE_TEXT_MAX_BOX_DIM = 90;
 const EDGE_TEXT_MAX_AREA = 1500;
 const BORDER_SUPPRESSION_PX = 6;
 const SKIN_DILATE_KERNEL_SIZE = 7;
+const OCCUPIED_GUARD_KERNEL_SIZE = 7;
 const ADAPTIVE_BLOCK_SIZE = 41;
 const CLAHE_CLIP_LIMIT = 2.0;
 const CLAHE_TILE_SIZE = 8;
@@ -686,24 +693,205 @@ export function createWhiteInkBuffer(width: number, height: number): ImageData {
 }
 
 /**
- * Resets an existing persistent ink buffer and stability map.
+ * Resets an existing persistent ink buffer, stability map, and erasure hysteresis map.
  */
 export function clearInkBuffer(
   buffer: ImageData,
   stabilityMap?: Uint8Array | null,
+  clearMap?: Uint8Array | null,
 ): void {
   buffer.data.fill(255);
   if (stabilityMap) {
     stabilityMap.fill(0);
   }
+  if (clearMap) {
+    clearMap.fill(0);
+  }
+}
+
+function populateOccupiedMaskFromBuffer(
+  bufData: Uint8ClampedArray,
+  occupiedMask: Mat,
+  pixelCount: number,
+): void {
+  const occupiedData = occupiedMask.data;
+  for (let i = 0; i < pixelCount; i += 1) {
+    const offset = i * 4;
+    occupiedData[i] =
+      bufData[offset] !== 255 ||
+      bufData[offset + 1] !== 255 ||
+      bufData[offset + 2] !== 255
+        ? 255
+        : 0;
+  }
+}
+
+function shiftUint8Grid(
+  grid: Uint8Array,
+  rows: number,
+  cols: number,
+  dx: number,
+  dy: number,
+): void {
+  const copy = new Uint8Array(grid);
+  grid.fill(0);
+  for (let y = 0; y < rows; y += 1) {
+    const srcY = y - dy;
+    if (srcY < 0 || srcY >= rows) {
+      continue;
+    }
+    for (let x = 0; x < cols; x += 1) {
+      const srcX = x - dx;
+      if (srcX >= 0 && srcX < cols) {
+        grid[y * cols + x] = copy[srcY * cols + srcX];
+      }
+    }
+  }
 }
 
 /**
- * Self-healing, non-destructive multi-color ink accumulator:
+ * Estimates small paper translation (±12px) between committed occupiedMask and current fgMask
+ * using central cv.matchTemplate. When 1 <= hypot(dx, dy) <= 12, shifts persistentBuffer
+ * via cv.warpAffine (filling exposed edges with #FFFFFF) along with stabilityMap and clearMap.
+ */
+function compensateMicroPaperShift(
+  cv: CV,
+  occupiedMask: Mat,
+  fgMask: Mat,
+  persistentBuffer: ImageData,
+  stabilityMap: Uint8Array,
+  clearMap: Uint8Array,
+): boolean {
+  const rows = fgMask.rows;
+  const cols = fgMask.cols;
+  if (
+    rows <= SHIFT_TEMPLATE_MARGIN_PX * 2 + 16 ||
+    cols <= SHIFT_TEMPLATE_MARGIN_PX * 2 + 16
+  ) {
+    return false;
+  }
+
+  if (
+    cv.countNonZero(occupiedMask) < SHIFT_MIN_PIXELS ||
+    cv.countNonZero(fgMask) < SHIFT_MIN_PIXELS
+  ) {
+    return false;
+  }
+
+  let templateRoi: Mat | null = null;
+  let searchRoi: Mat | null = null;
+  let matchResult: Mat | null = null;
+  let bufMat: Mat | null = null;
+  let shiftedBufMat: Mat | null = null;
+  let warpMat: Mat | null = null;
+
+  try {
+    const m = SHIFT_TEMPLATE_MARGIN_PX;
+    const r = SHIFT_SEARCH_RADIUS_PX;
+    const tplW = cols - m * 2;
+    const tplH = rows - m * 2;
+
+    templateRoi = occupiedMask.roi(new cv.Rect(m, m, tplW, tplH));
+    searchRoi = fgMask.roi(
+      new cv.Rect(m - r, m - r, tplW + r * 2, tplH + r * 2),
+    );
+    matchResult = new cv.Mat();
+
+    cv.matchTemplate(searchRoi, templateRoi, matchResult, cv.TM_CCORR_NORMED);
+    const matchData = matchResult.data32F;
+    const matchCols = matchResult.cols;
+    const matchRows = matchResult.rows;
+    let maxVal = -Infinity;
+    let maxX = r;
+    let maxY = r;
+
+    for (let my = 0; my < matchRows; my += 1) {
+      const rowOffset = my * matchCols;
+      for (let mx = 0; mx < matchCols; mx += 1) {
+        const val = matchData[rowOffset + mx];
+        if (val > maxVal) {
+          maxVal = val;
+          maxX = mx;
+          maxY = my;
+        }
+      }
+    }
+
+    const dx = Math.round(maxX - r);
+    const dy = Math.round(maxY - r);
+    const dist = Math.hypot(dx, dy);
+
+    if (maxVal < SHIFT_MIN_CORRELATION || dist < 1 || dist > r) {
+      return false;
+    }
+
+    bufMat = cv.matFromImageData(persistentBuffer);
+    shiftedBufMat = new cv.Mat();
+    warpMat = cv.matFromArray(2, 3, cv.CV_64FC1, [1, 0, dx, 0, 1, dy]);
+
+    cv.warpAffine(
+      bufMat,
+      shiftedBufMat,
+      warpMat,
+      new cv.Size(cols, rows),
+      cv.INTER_NEAREST,
+      cv.BORDER_CONSTANT,
+      new cv.Scalar(255, 255, 255, 255),
+    );
+
+    persistentBuffer.data.set(shiftedBufMat.data);
+    shiftUint8Grid(stabilityMap, rows, cols, dx, dy);
+    shiftUint8Grid(clearMap, rows, cols, dx, dy);
+    return true;
+  } finally {
+    templateRoi?.delete();
+    searchRoi?.delete();
+    matchResult?.delete();
+    bufMat?.delete();
+    shiftedBufMat?.delete();
+    warpMat?.delete();
+  }
+}
+
+/**
+ * Finds the nearest committed stroke RGB within a ±3px neighborhood so edge-flicker
+ * inside occupiedGuardMask propagates the existing stroke's color instead of haloing.
+ */
+function findNearbyCommittedColor(
+  bufData: Uint8ClampedArray,
+  rows: number,
+  cols: number,
+  x: number,
+  y: number,
+): readonly [number, number, number] | null {
+  for (let radius = 1; radius <= 3; radius += 1) {
+    const minY = Math.max(0, y - radius);
+    const maxY = Math.min(rows - 1, y + radius);
+    const minX = Math.max(0, x - radius);
+    const maxX = Math.min(cols - 1, x + radius);
+
+    for (let ny = minY; ny <= maxY; ny += 1) {
+      for (let nx = minX; nx <= maxX; nx += 1) {
+        const nOffset = (ny * cols + nx) * 4;
+        const r = bufData[nOffset];
+        const g = bufData[nOffset + 1];
+        const b = bufData[nOffset + 2];
+        if (r !== 255 || g !== 255 || b !== 255) {
+          return [r, g, b];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Self-healing, shift-compensated, non-destructive multi-color ink accumulator:
  * - Pauses stability increments, commits, and self-healing when global motion > 1.5%.
+ * - Tracks ±12px micro-shifts via central cv.matchTemplate and shifts persistentBuffer via cv.warpAffine.
  * - Rejects edge-anchored arm/wrist contours and excludes HSV skin-tone regions.
- * - Commits valid ink pixels once stabilityMap[idx] >= 6 frames as solid active color.
- * - Immediately self-heals false marks back to #FFFFFF when clean white paper (mask === 255) is detected.
+ * - Uses a 7x7 elliptical occupiedGuardMask (3px radius) to prevent colored halos around existing strokes.
+ * - Uses 10-frame erasure hysteresis (clearMap >= 10) and 6-frame commit stability (stabilityMap >= 6).
  */
 export function accumulateVirtualInk(
   cv: CV,
@@ -711,6 +899,7 @@ export function accumulateVirtualInk(
   skinMaskMat: Mat,
   persistentBuffer: ImageData,
   stabilityMap: Uint8Array,
+  clearMap: Uint8Array,
   activeInkColor: VirtualInkColor,
   isMotionFrozen: boolean,
 ): void {
@@ -729,15 +918,41 @@ export function accumulateVirtualInk(
   let labels: Mat | null = null;
   let stats: Mat | null = null;
   let centroids: Mat | null = null;
+  let occupiedMask: Mat | null = null;
+  let guardKernel: Mat | null = null;
+  let occupiedGuardMask: Mat | null = null;
 
   try {
     fgMask = new cv.Mat();
     labels = new cv.Mat();
     stats = new cv.Mat();
     centroids = new cv.Mat();
+    occupiedMask = new cv.Mat(rows, cols, cv.CV_8UC1);
+    occupiedGuardMask = new cv.Mat();
 
     // inkMaskMat is white-background (0 = ink, 255 = paper); invert to foreground (255 = ink).
     cv.threshold(inkMaskMat, fgMask, 127, 255, cv.THRESH_BINARY_INV);
+
+    populateOccupiedMaskFromBuffer(bufData, occupiedMask, pixelCount);
+
+    const didShift = compensateMicroPaperShift(
+      cv,
+      occupiedMask,
+      fgMask,
+      persistentBuffer,
+      stabilityMap,
+      clearMap,
+    );
+    if (didShift) {
+      populateOccupiedMaskFromBuffer(bufData, occupiedMask, pixelCount);
+    }
+
+    guardKernel = cv.getStructuringElement(
+      cv.MORPH_ELLIPSE,
+      new cv.Size(OCCUPIED_GUARD_KERNEL_SIZE, OCCUPIED_GUARD_KERNEL_SIZE),
+    );
+    cv.dilate(occupiedMask, occupiedGuardMask, guardKernel);
+    const guardData = occupiedGuardMask.data;
 
     const numLabels = cv.connectedComponentsWithStats(
       fgMask,
@@ -801,19 +1016,29 @@ export function accumulateVirtualInk(
 
       if (isCleanPaper) {
         stabilityMap[i] = 0;
-        // Immediate self-healing: reset any previously stamped false mark back to #FFFFFF.
-        if (
+        const isCommittedPixel =
           bufData[offset] !== 255 ||
           bufData[offset + 1] !== 255 ||
-          bufData[offset + 2] !== 255
-        ) {
-          bufData[offset] = 255;
-          bufData[offset + 1] = 255;
-          bufData[offset + 2] = 255;
-          bufData[offset + 3] = 255;
+          bufData[offset + 2] !== 255;
+
+        if (isCommittedPixel) {
+          if (clearMap[i] < 255) {
+            clearMap[i] += 1;
+          }
+          if (clearMap[i] >= CLEAR_FRAME_THRESHOLD) {
+            bufData[offset] = 255;
+            bufData[offset + 1] = 255;
+            bufData[offset + 2] = 255;
+            bufData[offset + 3] = 255;
+            clearMap[i] = 0;
+          }
+        } else {
+          clearMap[i] = 0;
         }
         continue;
       }
+
+      clearMap[i] = 0;
 
       if (!isValidInk) {
         stabilityMap[i] = 0;
@@ -834,10 +1059,28 @@ export function accumulateVirtualInk(
         bufData[offset + 1] === 255 &&
         bufData[offset + 2] === 255
       ) {
-        bufData[offset] = targetR;
-        bufData[offset + 1] = targetG;
-        bufData[offset + 2] = targetB;
-        bufData[offset + 3] = 255;
+        if (guardData[i] === 0) {
+          bufData[offset] = targetR;
+          bufData[offset + 1] = targetG;
+          bufData[offset + 2] = targetB;
+          bufData[offset + 3] = 255;
+        } else {
+          const x = i % cols;
+          const y = (i - x) / cols;
+          const nearbyColor = findNearbyCommittedColor(
+            bufData,
+            rows,
+            cols,
+            x,
+            y,
+          );
+          if (nearbyColor) {
+            bufData[offset] = nearbyColor[0];
+            bufData[offset + 1] = nearbyColor[1];
+            bufData[offset + 2] = nearbyColor[2];
+            bufData[offset + 3] = 255;
+          }
+        }
       }
     }
   } finally {
@@ -845,6 +1088,9 @@ export function accumulateVirtualInk(
     labels?.delete();
     stats?.delete();
     centroids?.delete();
+    occupiedMask?.delete();
+    guardKernel?.delete();
+    occupiedGuardMask?.delete();
   }
 }
 
@@ -1056,5 +1302,54 @@ export function renderTextAnnotationsToCanvas(
     }
 
     ctx.restore();
+  }
+}
+
+/**
+ * Renders a slide image onto a #FFFFFF canvas, optionally clipping to revealRect
+ * (used for the Student View so everything outside revealRect remains pure #FFFFFF).
+ */
+export function renderSlideToCanvas(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  slideImage: HTMLImageElement | null,
+  revealRect: RevealRect | null,
+): void {
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+  if (
+    !slideImage ||
+    !slideImage.complete ||
+    slideImage.naturalWidth === 0 ||
+    slideImage.naturalHeight === 0
+  ) {
+    return;
+  }
+
+  const scale = Math.min(
+    canvasWidth / slideImage.naturalWidth,
+    canvasHeight / slideImage.naturalHeight,
+  );
+  const drawW = slideImage.naturalWidth * scale;
+  const drawH = slideImage.naturalHeight * scale;
+  const drawX = (canvasWidth - drawW) / 2;
+  const drawY = (canvasHeight - drawH) / 2;
+
+  if (revealRect) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(
+      revealRect.x * canvasWidth,
+      revealRect.y * canvasHeight,
+      revealRect.width * canvasWidth,
+      revealRect.height * canvasHeight,
+    );
+    ctx.clip();
+    ctx.drawImage(slideImage, drawX, drawY, drawW, drawH);
+    ctx.restore();
+  } else {
+    ctx.drawImage(slideImage, drawX, drawY, drawW, drawH);
   }
 }

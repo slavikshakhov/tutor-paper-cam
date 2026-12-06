@@ -5,6 +5,23 @@ export interface CameraDevice {
 
 export type ColorMode = 'bw' | 'color';
 
+export type WorkspaceMode = 'live' | 'slides';
+
+export type SlideFitMode = 'contain' | 'fit-width';
+
+export interface SlideItem {
+  id: string;
+  imageDataUrl: string;
+  title: string;
+}
+
+export interface RevealRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type RotationAngle = 0 | 90 | 180 | 270;
 
 export type VirtualInkColor = 'black' | 'red' | 'blue' | 'green';
