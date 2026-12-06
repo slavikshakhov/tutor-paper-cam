@@ -5,6 +5,8 @@ export interface SettingsPopoverProps {
   onChangeInkStrength: (value: number) => void;
   lineThickness: number;
   onChangeLineThickness: (value: number) => void;
+  edgeTrimPercent: number;
+  onChangeEdgeTrimPercent: (value: number) => void;
 }
 
 export function SettingsPopover({
@@ -12,6 +14,8 @@ export function SettingsPopover({
   onChangeInkStrength,
   lineThickness,
   onChangeLineThickness,
+  edgeTrimPercent,
+  onChangeEdgeTrimPercent,
 }: SettingsPopoverProps) {
   const [isOpen, setIsOpen] = useState<boolean>(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -96,6 +100,27 @@ export function SettingsPopover({
               value={lineThickness}
               onChange={(event) =>
                 onChangeLineThickness(Number(event.target.value))
+              }
+            />
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-header">
+              <label htmlFor="settings-edge-trim">Edge Trim</label>
+              <span className="settings-value">
+                {edgeTrimPercent.toFixed(1)}%
+              </span>
+            </div>
+            <input
+              id="settings-edge-trim"
+              className="settings-slider"
+              type="range"
+              min={0}
+              max={8}
+              step={0.5}
+              value={edgeTrimPercent}
+              onChange={(event) =>
+                onChangeEdgeTrimPercent(Number(event.target.value))
               }
             />
           </div>

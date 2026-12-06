@@ -8,6 +8,7 @@ import {
   type ProcessingSettings,
   type RevealRect,
   type RotationAngle,
+  type TextAlignment,
   type TextBoxAnnotation,
   type TextSegment,
   type VirtualInkColor,
@@ -35,7 +36,8 @@ const MAX_INK_BLOB_AREA = 3500;
 const EDGE_ANCHOR_MARGIN_PX = 4;
 const EDGE_TEXT_MAX_BOX_DIM = 90;
 const EDGE_TEXT_MAX_AREA = 1500;
-const BORDER_SUPPRESSION_PX = 6;
+const DEFAULT_EDGE_TRIM_PERCENT = 4.5;
+const HORIZONTAL_TO_VERTICAL_MARGIN_RATIO = 0.6;
 const SKIN_DILATE_KERNEL_SIZE = 7;
 const OCCUPIED_GUARD_KERNEL_SIZE = 7;
 const ADAPTIVE_BLOCK_SIZE = 41;
@@ -480,9 +482,55 @@ function applyRotation(cv: CV, src: Mat, rotation: RotationAngle): Mat {
   }
 }
 
+function getSafeMarginRatios(edgeTrimPercent: number): {
+  verticalRatio: number;
+  horizontalRatio: number;
+} {
+  const clamped = Math.min(8, Math.max(0, edgeTrimPercent));
+  const verticalRatio = clamped / 100;
+  const horizontalRatio = verticalRatio * HORIZONTAL_TO_VERTICAL_MARGIN_RATIO;
+  return { verticalRatio, horizontalRatio };
+}
+
+/**
+ * Forces the outer safe margin on all four sides of an RGBA cv.Mat to pure #FFFFFF (255, 255, 255, 255).
+ */
+function applySafeEdgeMarginToRgbaMat(
+  rgbaMat: Mat,
+  edgeTrimPercent: number,
+): void {
+  const rows = rgbaMat.rows;
+  const cols = rgbaMat.cols;
+  if (rows <= 0 || cols <= 0) {
+    return;
+  }
+
+  const { verticalRatio, horizontalRatio } =
+    getSafeMarginRatios(edgeTrimPercent);
+  const marginX = Math.min(
+    Math.floor(cols / 2),
+    Math.round(cols * horizontalRatio),
+  );
+  const marginY = Math.min(
+    Math.floor(rows / 2),
+    Math.round(rows * verticalRatio),
+  );
+  const data = rgbaMat.data;
+
+  for (let y = 0; y < rows; y += 1) {
+    const rowStart = y * cols * 4;
+    if (y < marginY || y >= rows - marginY) {
+      data.fill(255, rowStart, rowStart + cols * 4);
+    } else {
+      data.fill(255, rowStart, rowStart + marginX * 4);
+      data.fill(255, rowStart + (cols - marginX) * 4, rowStart + cols * 4);
+    }
+  }
+}
+
 /**
  * Full whiteboard frame pipeline for physical color mode:
- * perspective warp -> 90°-step rotation -> shadow removal & levels.
+ * perspective warp -> 90°-step rotation -> shadow removal & levels -> safe white edge margin.
  */
 export function processWhiteboardFrame(
   cv: CV,
@@ -495,13 +543,15 @@ export function processWhiteboardFrame(
   try {
     warped = applyPerspectiveWarp(cv, src, settings.corners);
     oriented = applyRotation(cv, warped, settings.rotation);
-    return removeShadowsAndEnhance(
+    const enhanced = removeShadowsAndEnhance(
       cv,
       oriented,
       settings.colorMode,
       settings.inkStrength,
       settings.lineThickness,
     );
+    applySafeEdgeMarginToRgbaMat(enhanced, settings.edgeTrimPercent);
+    return enhanced;
   } finally {
     warped?.delete();
     oriented?.delete();
@@ -515,15 +565,26 @@ export interface WarpedInkFrame {
 }
 
 /**
- * Sets the outermost 6px border on all four sides of a white-background mask
- * (0 = ink, 255 = paper) to 255 (paper) so desk border lines never appear.
+ * Sets the outermost safe margin (4.5% top/bottom, 2.5% left/right at default)
+ * of a single-channel grayscale/white-background mask to 255 (pure white).
  */
-function suppressBorderMargin(inkMask: Mat, marginPx: number): void {
-  const rows = inkMask.rows;
-  const cols = inkMask.cols;
-  const data = inkMask.data;
-  const clampMarginY = Math.min(marginPx, Math.floor(rows / 2));
-  const clampMarginX = Math.min(marginPx, Math.floor(cols / 2));
+function suppressBorderMargin(
+  singleChannelMat: Mat,
+  edgeTrimPercent: number,
+): void {
+  const rows = singleChannelMat.rows;
+  const cols = singleChannelMat.cols;
+  const data = singleChannelMat.data;
+  const { verticalRatio, horizontalRatio } =
+    getSafeMarginRatios(edgeTrimPercent);
+  const clampMarginY = Math.min(
+    Math.floor(rows / 2),
+    Math.round(rows * verticalRatio),
+  );
+  const clampMarginX = Math.min(
+    Math.floor(cols / 2),
+    Math.round(cols * horizontalRatio),
+  );
 
   for (let y = 0; y < rows; y += 1) {
     const rowOffset = y * cols;
@@ -617,6 +678,7 @@ export function extractEnhancedInkMask(
     oriented = applyRotation(cv, warped, settings.rotation);
 
     cv.cvtColor(oriented, warpedGray, cv.COLOR_RGBA2GRAY);
+
     buildBinaryInkMask(
       cv,
       warpedGray,
@@ -627,7 +689,7 @@ export function extractEnhancedInkMask(
 
     skinMask = buildDilatedSkinMask(cv, oriented);
     inkMask.setTo(new cv.Scalar(255), skinMask);
-    suppressBorderMargin(inkMask, BORDER_SUPPRESSION_PX);
+    suppressBorderMargin(inkMask, settings.edgeTrimPercent);
 
     return { warpedGray, inkMask, skinMask };
   } catch (error) {
@@ -690,6 +752,47 @@ export function createWhiteInkBuffer(width: number, height: number): ImageData {
   const data = new Uint8ClampedArray(width * height * 4);
   data.fill(255);
   return new ImageData(data, width, height);
+}
+
+/**
+ * Forces all pixels within the safe edge margin (default 4.5% top/bottom, 2.5% left/right)
+ * of the persistent ImageData buffer to pure #FFFFFF (255, 255, 255, 255)
+ * and clears their stability/clear counters.
+ */
+export function applySafeEdgeMarginToBuffer(
+  buffer: ImageData,
+  stabilityMap?: Uint8Array | null,
+  clearMap?: Uint8Array | null,
+  edgeTrimPercent = DEFAULT_EDGE_TRIM_PERCENT,
+): void {
+  const cols = buffer.width;
+  const rows = buffer.height;
+  if (cols <= 0 || rows <= 0) {
+    return;
+  }
+
+  const { verticalRatio, horizontalRatio } =
+    getSafeMarginRatios(edgeTrimPercent);
+  const marginX = Math.min(Math.floor(cols / 2), Math.round(cols * horizontalRatio));
+  const marginY = Math.min(Math.floor(rows / 2), Math.round(rows * verticalRatio));
+  const data = buffer.data;
+
+  for (let y = 0; y < rows; y += 1) {
+    const rowIdx = y * cols;
+    const rowByteStart = rowIdx * 4;
+    if (y < marginY || y >= rows - marginY) {
+      data.fill(255, rowByteStart, rowByteStart + cols * 4);
+      stabilityMap?.fill(0, rowIdx, rowIdx + cols);
+      clearMap?.fill(0, rowIdx, rowIdx + cols);
+    } else {
+      data.fill(255, rowByteStart, rowByteStart + marginX * 4);
+      data.fill(255, rowByteStart + (cols - marginX) * 4, rowByteStart + cols * 4);
+      stabilityMap?.fill(0, rowIdx, rowIdx + marginX);
+      stabilityMap?.fill(0, rowIdx + cols - marginX, rowIdx + cols);
+      clearMap?.fill(0, rowIdx, rowIdx + marginX);
+      clearMap?.fill(0, rowIdx + cols - marginX, rowIdx + cols);
+    }
+  }
 }
 
 /**
@@ -902,6 +1005,7 @@ export function accumulateVirtualInk(
   clearMap: Uint8Array,
   activeInkColor: VirtualInkColor,
   isMotionFrozen: boolean,
+  edgeTrimPercent = DEFAULT_EDGE_TRIM_PERCENT,
 ): void {
   if (isMotionFrozen) {
     return;
@@ -1083,6 +1187,13 @@ export function accumulateVirtualInk(
         }
       }
     }
+
+    applySafeEdgeMarginToBuffer(
+      persistentBuffer,
+      stabilityMap,
+      clearMap,
+      edgeTrimPercent,
+    );
   } finally {
     fgMask?.delete();
     labels?.delete();
@@ -1099,15 +1210,38 @@ interface StyledToken {
   color: InkColor;
 }
 
+interface WrappedAlignedLine {
+  tokens: StyledToken[];
+  align: TextAlignment;
+}
+
+function measureLineTokensWidth(
+  ctx: CanvasRenderingContext2D,
+  tokens: readonly StyledToken[],
+): number {
+  let total = 0;
+  for (const tok of tokens) {
+    total += ctx.measureText(tok.text).width;
+  }
+  return total;
+}
+
 function wrapSegmentLines(
   ctx: CanvasRenderingContext2D,
   segments: readonly TextSegment[],
+  lineAlignments: readonly TextAlignment[] | undefined,
   maxWidth: number,
-): StyledToken[][] {
-  const lines: StyledToken[][] = [[]];
+): WrappedAlignedLine[] {
+  let paragraphIndex = 0;
+  const getAlign = (idx: number): TextAlignment =>
+    lineAlignments?.[idx] ?? 'left';
+
+  const lines: WrappedAlignedLine[] = [
+    { tokens: [], align: getAlign(0) },
+  ];
 
   const pushToken = (token: StyledToken): void => {
-    const currentLine = lines[lines.length - 1];
+    const currentLine = lines[lines.length - 1].tokens;
     const lastToken = currentLine[currentLine.length - 1];
     if (lastToken && lastToken.color === token.color) {
       lastToken.text += token.text;
@@ -1116,20 +1250,13 @@ function wrapSegmentLines(
     }
   };
 
-  const measureLineWidth = (line: readonly StyledToken[]): number => {
-    let total = 0;
-    for (const tok of line) {
-      total += ctx.measureText(tok.text).width;
-    }
-    return total;
-  };
-
   for (const segment of segments) {
     const paragraphs = segment.text.split('\n');
 
     for (let pIndex = 0; pIndex < paragraphs.length; pIndex += 1) {
       if (pIndex > 0) {
-        lines.push([]);
+        paragraphIndex += 1;
+        lines.push({ tokens: [], align: getAlign(paragraphIndex) });
       }
 
       const paragraph = paragraphs[pIndex];
@@ -1137,7 +1264,6 @@ function wrapSegmentLines(
         continue;
       }
 
-      // Split keeping whitespace tokens intact so spacing between colored spans is exact.
       const parts = paragraph.split(/(\s+)/);
       for (const part of parts) {
         if (!part) {
@@ -1145,8 +1271,8 @@ function wrapSegmentLines(
         }
 
         const isWhitespace = /^\s+$/.test(part);
-        const currentLine = lines[lines.length - 1];
-        const currentWidth = measureLineWidth(currentLine);
+        const currentLine = lines[lines.length - 1].tokens;
+        const currentWidth = measureLineTokensWidth(ctx, currentLine);
         const partWidth = ctx.measureText(part).width;
 
         if (isWhitespace) {
@@ -1162,13 +1288,12 @@ function wrapSegmentLines(
         }
 
         if (currentLine.length > 0) {
-          lines.push([]);
+          lines.push({ tokens: [], align: getAlign(paragraphIndex) });
         }
 
         if (partWidth <= maxWidth) {
           pushToken({ text: part, color: segment.color });
         } else {
-          // Break oversized single words character-by-character.
           let chunk = '';
           for (const char of part) {
             const candidate = chunk + char;
@@ -1177,7 +1302,7 @@ function wrapSegmentLines(
             } else {
               if (chunk) {
                 pushToken({ text: chunk, color: segment.color });
-                lines.push([]);
+                lines.push({ tokens: [], align: getAlign(paragraphIndex) });
               }
               chunk = char;
             }
@@ -1233,7 +1358,15 @@ export function renderTextAnnotationsToCanvas(
   const scaleFactor = canvasHeight / TARGET_WARP_HEIGHT;
 
   for (const box of textBoxes) {
-    const hasContent = box.segments.some((seg) => seg.text.trim().length > 0);
+    const resolvedSegments: readonly TextSegment[] =
+      box.segments.length > 0
+        ? box.segments
+        : box.text
+          ? [{ text: box.text, color: box.activeColor }]
+          : [];
+    const hasContent = resolvedSegments.some(
+      (seg) => seg.text.trim().length > 0,
+    );
     if (!hasContent && !box.hasBorder) {
       continue;
     }
@@ -1283,16 +1416,28 @@ export function renderTextAnnotationsToCanvas(
     ctx.font = `${fontWeight} ${scaledFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
     ctx.textBaseline = 'top';
 
-    const wrappedLines = wrapSegmentLines(ctx, box.segments, maxTextWidth);
+    const wrappedLines = wrapSegmentLines(
+      ctx,
+      resolvedSegments,
+      box.lineAligns,
+      maxTextWidth,
+    );
     let cursorY = boxY + padding;
 
-    for (const lineTokens of wrappedLines) {
+    for (const line of wrappedLines) {
       if (cursorY > boxY + boxH) {
         break;
       }
 
+      const lineWidth = measureLineTokensWidth(ctx, line.tokens);
       let cursorX = boxX + padding;
-      for (const token of lineTokens) {
+      if (line.align === 'center') {
+        cursorX += Math.max(0, (maxTextWidth - lineWidth) / 2);
+      } else if (line.align === 'right') {
+        cursorX += Math.max(0, maxTextWidth - lineWidth);
+      }
+
+      for (const token of line.tokens) {
         ctx.fillStyle = VIRTUAL_INK_PALETTE[token.color].hex;
         ctx.fillText(token.text, cursorX, cursorY);
         cursorX += ctx.measureText(token.text).width;

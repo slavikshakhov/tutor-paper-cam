@@ -20,6 +20,7 @@ import {
   type VirtualInkColor,
   type WorkspaceMode,
 } from './types/whiteboard';
+import { exportLessonPdf } from './utils/exportLessonPdf';
 import { exportCanvasSnapshot } from './utils/exportSnapshot';
 import { createSlideFromDataUrl, importSlideFiles } from './utils/slideImport';
 import { clearSlideDeck, loadSlideDeck, saveSlideDeck } from './utils/slideStorage';
@@ -73,6 +74,10 @@ function loadInitialSettings(): ProcessingSettings {
         typeof record.lineThickness === 'number'
           ? Math.min(100, Math.max(0, Math.round(record.lineThickness)))
           : DEFAULT_PROCESSING_SETTINGS.lineThickness,
+      edgeTrimPercent:
+        typeof record.edgeTrimPercent === 'number'
+          ? Math.min(8, Math.max(0, record.edgeTrimPercent))
+          : DEFAULT_PROCESSING_SETTINGS.edgeTrimPercent,
       rotation: isValidRotation(record.rotation)
         ? record.rotation
         : DEFAULT_PROCESSING_SETTINGS.rotation,
@@ -101,7 +106,10 @@ function TeacherWhiteboard() {
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [isToolbarCollapsed, setIsToolbarCollapsed] = useState<boolean>(false);
   const [isTextMode, setIsTextMode] = useState<boolean>(false);
-  const [textBoxes, setTextBoxes] = useState<TextBoxAnnotation[]>([]);
+  const [liveTextBoxes, setLiveTextBoxes] = useState<TextBoxAnnotation[]>([]);
+  const [slideTextBoxesById, setSlideTextBoxesById] = useState<
+    Record<string, TextBoxAnnotation[]>
+  >({});
 
   const [slides, setSlides] = useState<SlideItem[]>([]);
   const [currentSlideIndex, setCurrentSlideIndex] = useState<number>(0);
@@ -111,7 +119,11 @@ function TeacherWhiteboard() {
   const [liveRevealRect, setLiveRevealRect] = useState<RevealRect | null>(null);
   const [liveFitMode, setLiveFitMode] = useState<SlideFitMode>('contain');
   const [scrollTopRatio, setScrollTopRatio] = useState<number>(0);
-  const [toastNotice, setToastNotice] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<{
+    message: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
 
   useEffect(() => {
     if (!toastNotice) {
@@ -155,6 +167,7 @@ function TeacherWhiteboard() {
     const payload: PersistedWhiteboardSettings = {
       inkStrength: settings.inkStrength,
       lineThickness: settings.lineThickness,
+      edgeTrimPercent: settings.edgeTrimPercent,
       rotation: settings.rotation,
       corners: settings.corners,
     };
@@ -166,6 +179,7 @@ function TeacherWhiteboard() {
   }, [
     settings.inkStrength,
     settings.lineThickness,
+    settings.edgeTrimPercent,
     settings.rotation,
     settings.corners,
   ]);
@@ -180,6 +194,12 @@ function TeacherWhiteboard() {
   } = useWebcam();
 
   const activeSlide = slides[currentSlideIndex] ?? null;
+  const activeTextBoxes =
+    workspaceMode === 'live'
+      ? liveTextBoxes
+      : activeSlide
+        ? (slideTextBoxesById[activeSlide.id] ?? [])
+        : [];
 
   const {
     openCvStatus,
@@ -200,7 +220,7 @@ function TeacherWhiteboard() {
     liveRevealRect,
     liveFitMode,
     settings,
-    textBoxes,
+    textBoxes: activeTextBoxes,
   });
 
   const isOutputReady =
@@ -247,6 +267,7 @@ function TeacherWhiteboard() {
     if (slides.length === 0) {
       return;
     }
+    const deletedSlideId = slides[currentSlideIndex]?.id;
     const updatedSlides = slides.filter((_, idx) => idx !== currentSlideIndex);
     const nextIndex =
       updatedSlides.length === 0
@@ -255,6 +276,16 @@ function TeacherWhiteboard() {
 
     setSlides(updatedSlides);
     setCurrentSlideIndex(nextIndex);
+    if (deletedSlideId) {
+      setSlideTextBoxesById((prev) => {
+        if (!(deletedSlideId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[deletedSlideId];
+        return next;
+      });
+    }
     void saveSlideDeck(updatedSlides, nextIndex);
   }, [slides, currentSlideIndex]);
 
@@ -262,6 +293,7 @@ function TeacherWhiteboard() {
     setSlides([]);
     setCurrentSlideIndex(0);
     setRevealRect(null);
+    setSlideTextBoxesById({});
     void clearSlideDeck();
   }, []);
 
@@ -269,7 +301,7 @@ function TeacherWhiteboard() {
     try {
       const { slides: imported, notices } = await importSlideFiles(files);
       if (notices.length > 0) {
-        setToastNotice(notices[0]);
+        setToastNotice({ message: notices[0] });
       }
       if (imported.length === 0) {
         return;
@@ -284,9 +316,16 @@ function TeacherWhiteboard() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to import slide files.';
-      setToastNotice(message);
+      setToastNotice({ message });
     }
   }, []);
+
+  const handleNewLivePage = useCallback(() => {
+    setLiveTextBoxes([]);
+    setLiveRevealRect(null);
+    setLiveFitMode('contain');
+    clearInkLayer();
+  }, [clearInkLayer]);
 
   const handleSnapCameraToSlide = useCallback(() => {
     const dataUrl = captureCameraSnapshotDataUrl();
@@ -309,10 +348,15 @@ function TeacherWhiteboard() {
 
     setSlides(updatedSlides);
     setCurrentSlideIndex(insertIndex);
-    setToastNotice(
-      `Inserted as Slide ${insertIndex + 1} of ${updatedSlides.length}`,
-    );
-  }, [captureCameraSnapshotDataUrl, slides, currentSlideIndex]);
+    setToastNotice({
+      message: `Inserted as Slide ${insertIndex + 1} of ${updatedSlides.length}`,
+      actionLabel: 'Clear for New Page',
+      onAction: () => {
+        handleNewLivePage();
+        setToastNotice(null);
+      },
+    });
+  }, [captureCameraSnapshotDataUrl, slides, currentSlideIndex, handleNewLivePage]);
 
   const handleClearReveal = useCallback(() => {
     if (workspaceMode === 'live') {
@@ -347,26 +391,78 @@ function TeacherWhiteboard() {
     [workspaceMode],
   );
 
-  const handleCreateTextBox = useCallback((box: TextBoxAnnotation) => {
-    setTextBoxes((prev) => [...prev, box]);
-  }, []);
+  const handleCreateTextBox = useCallback(
+    (box: TextBoxAnnotation) => {
+      if (workspaceMode === 'live') {
+        setLiveTextBoxes((prev) => [...prev, box]);
+        return;
+      }
+      if (!activeSlide) {
+        return;
+      }
+      const slideId = activeSlide.id;
+      setSlideTextBoxesById((prev) => ({
+        ...prev,
+        [slideId]: [...(prev[slideId] ?? []), box],
+      }));
+    },
+    [workspaceMode, activeSlide],
+  );
 
   const handleUpdateTextBox = useCallback(
     (id: string, patch: Partial<TextBoxAnnotation>) => {
-      setTextBoxes((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, ...patch } : item)),
-      );
+      if (workspaceMode === 'live') {
+        setLiveTextBoxes((prev) =>
+          prev.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+        );
+        return;
+      }
+      if (!activeSlide) {
+        return;
+      }
+      const slideId = activeSlide.id;
+      setSlideTextBoxesById((prev) => ({
+        ...prev,
+        [slideId]: (prev[slideId] ?? []).map((item) =>
+          item.id === id ? { ...item, ...patch } : item,
+        ),
+      }));
     },
-    [],
+    [workspaceMode, activeSlide],
   );
 
-  const handleDeleteTextBox = useCallback((id: string) => {
-    setTextBoxes((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const handleDeleteTextBox = useCallback(
+    (id: string) => {
+      if (workspaceMode === 'live') {
+        setLiveTextBoxes((prev) => prev.filter((item) => item.id !== id));
+        return;
+      }
+      if (!activeSlide) {
+        return;
+      }
+      const slideId = activeSlide.id;
+      setSlideTextBoxesById((prev) => ({
+        ...prev,
+        [slideId]: (prev[slideId] ?? []).filter((item) => item.id !== id),
+      }));
+    },
+    [workspaceMode, activeSlide],
+  );
 
   const handleClearTextBoxes = useCallback(() => {
-    setTextBoxes([]);
-  }, []);
+    if (workspaceMode === 'live') {
+      setLiveTextBoxes([]);
+      return;
+    }
+    if (!activeSlide) {
+      return;
+    }
+    const slideId = activeSlide.id;
+    setSlideTextBoxesById((prev) => ({
+      ...prev,
+      [slideId]: [],
+    }));
+  }, [workspaceMode, activeSlide]);
 
   useKeyboardShortcuts({
     activeInkColor: settings.activeInkColor,
@@ -415,6 +511,13 @@ function TeacherWhiteboard() {
     }));
   }, []);
 
+  const handleChangeEdgeTrimPercent = useCallback((edgeTrimPercent: number) => {
+    setSettings((prev) => ({
+      ...prev,
+      edgeTrimPercent,
+    }));
+  }, []);
+
   const handleChangeCorners = useCallback((corners: CornerPoints) => {
     setSettings((prev) => ({
       ...prev,
@@ -435,6 +538,25 @@ function TeacherWhiteboard() {
     }
   }, []);
 
+  const handleSaveLessonPdf = useCallback(() => {
+    if (slides.length === 0) {
+      return;
+    }
+    const defaultName = `Lesson-${new Date().toISOString().slice(0, 10)}.pdf`;
+
+    void exportLessonPdf(slides, slideTextBoxesById, defaultName)
+      .then((result) => {
+        if (result.status === 'saved') {
+          setToastNotice({ message: `Saved ${result.filename}` });
+        }
+      })
+      .catch((err: unknown) => {
+        const message =
+          err instanceof Error ? err.message : 'Unable to export lesson PDF.';
+        setToastNotice({ message });
+      });
+  }, [slides, slideTextBoxesById]);
+
   return (
     <div className="app-shell">
       <Toolbar
@@ -448,9 +570,10 @@ function TeacherWhiteboard() {
         activeInkColor={settings.activeInkColor}
         onSelectInkColor={handleSelectInkColor}
         onClearPage={clearInkLayer}
+        onNewPage={handleNewLivePage}
         isTextMode={isTextMode}
         onToggleTextMode={handleToggleTextMode}
-        hasTextBoxes={textBoxes.length > 0}
+        hasTextBoxes={activeTextBoxes.length > 0}
         onClearTextBoxes={handleClearTextBoxes}
         rotation={settings.rotation}
         onRotateCcw={handleRotateCcw}
@@ -459,10 +582,13 @@ function TeacherWhiteboard() {
         onChangeInkStrength={handleChangeInkStrength}
         lineThickness={settings.lineThickness}
         onChangeLineThickness={handleChangeLineThickness}
+        edgeTrimPercent={settings.edgeTrimPercent}
+        onChangeEdgeTrimPercent={handleChangeEdgeTrimPercent}
         isCalibrating={isCalibrating}
         onToggleCalibrate={() => setIsCalibrating((prev) => !prev)}
         onResetCorners={handleResetCorners}
         onSaveSnapshot={handleSaveSnapshot}
+        onSaveLessonPdf={handleSaveLessonPdf}
         onOpenStudentWindow={openStudentWindow}
         slides={slides}
         slideCount={slides.length}
@@ -510,7 +636,7 @@ function TeacherWhiteboard() {
         isCalibrating={isCalibrating}
         corners={settings.corners}
         onChangeCorners={handleChangeCorners}
-        textBoxes={textBoxes}
+        textBoxes={activeTextBoxes}
         isTextMode={isTextMode}
         activeInkColor={settings.activeInkColor}
         onCreateTextBox={handleCreateTextBox}
@@ -520,7 +646,16 @@ function TeacherWhiteboard() {
 
       {toastNotice && (
         <div className="toast-banner" role="status" aria-live="polite">
-          <span>{toastNotice}</span>
+          <span>{toastNotice.message}</span>
+          {toastNotice.actionLabel && toastNotice.onAction && (
+            <button
+              type="button"
+              className="toast-action-btn"
+              onClick={toastNotice.onAction}
+            >
+              {toastNotice.actionLabel}
+            </button>
+          )}
           <button
             type="button"
             className="toast-dismiss-btn"

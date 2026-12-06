@@ -1,4 +1,4 @@
-import type { InkColor, TextSegment } from '../types/whiteboard';
+import type { InkColor, TextAlignment, TextSegment } from '../types/whiteboard';
 
 /**
  * Joins all text segments into a single plain-text string.
@@ -56,6 +56,32 @@ function sliceSegments(
   }
 
   return sliced;
+}
+
+/**
+ * Splits segments into an array of per-paragraph segment lists (split on '\n').
+ */
+export function splitSegmentsByParagraph(
+  segments: readonly TextSegment[],
+): TextSegment[][] {
+  const paragraphs: TextSegment[][] = [[]];
+
+  for (const seg of segments) {
+    const parts = seg.text.split('\n');
+    for (let i = 0; i < parts.length; i += 1) {
+      if (i > 0) {
+        paragraphs.push([]);
+      }
+      if (parts[i]) {
+        paragraphs[paragraphs.length - 1].push({
+          text: parts[i],
+          color: seg.color,
+        });
+      }
+    }
+  }
+
+  return paragraphs;
 }
 
 /**
@@ -128,4 +154,75 @@ export function recolorSegmentRange(
   const after = sliceSegments(segments, clampedEnd, plainLength);
 
   return normalizeSegments([...before, ...middle, ...after]);
+}
+
+/**
+ * Returns [start, end] character offsets for every '\n'-delimited paragraph.
+ */
+export function getParagraphLineRanges(
+  plainText: string,
+): Array<{ start: number; end: number }> {
+  const ranges: Array<{ start: number; end: number }> = [];
+  let lineStart = 0;
+
+  for (let i = 0; i <= plainText.length; i += 1) {
+    if (i === plainText.length || plainText[i] === '\n') {
+      ranges.push({ start: lineStart, end: i });
+      lineStart = i + 1;
+    }
+  }
+
+  return ranges;
+}
+
+/**
+ * Returns paragraph indices intersecting [selStart, selEnd] (or the cursor's line when collapsed).
+ */
+export function getIntersectingLineIndices(
+  plainText: string,
+  selStart: number,
+  selEnd: number,
+): number[] {
+  const ranges = getParagraphLineRanges(plainText);
+  const minSel = Math.min(selStart, selEnd);
+  const maxSel = Math.max(selStart, selEnd);
+  const indices: number[] = [];
+
+  for (let i = 0; i < ranges.length; i += 1) {
+    const { start, end } = ranges[i];
+    if (minSel === maxSel) {
+      if (minSel >= start && minSel <= end) {
+        indices.push(i);
+        break;
+      }
+    } else if (maxSel > start && minSel <= end) {
+      indices.push(i);
+    }
+  }
+
+  if (indices.length === 0 && ranges.length > 0) {
+    indices.push(0);
+  }
+  return indices;
+}
+
+/**
+ * Updates alignment only for targetIndices, keeping other lines untouched.
+ */
+export function applyAlignmentToLineIndices(
+  currentAlignments: readonly TextAlignment[] | undefined,
+  lineCount: number,
+  targetIndices: readonly number[],
+  align: TextAlignment,
+): TextAlignment[] {
+  const targetSet = new Set(targetIndices);
+  const next: TextAlignment[] = [];
+  for (let i = 0; i < lineCount; i += 1) {
+    if (targetSet.has(i)) {
+      next.push(align);
+    } else {
+      next.push(currentAlignments?.[i] ?? 'left');
+    }
+  }
+  return next;
 }

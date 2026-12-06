@@ -30,6 +30,8 @@ export type InkColor = VirtualInkColor;
 
 export type TextBoxFontSize = 'sm' | 'md' | 'lg';
 
+export type TextAlignment = 'left' | 'center' | 'right';
+
 export const TEXT_BOX_FONT_SIZES: Record<TextBoxFontSize, number> = {
   sm: 20,
   md: 28,
@@ -47,7 +49,9 @@ export interface TextBoxAnnotation {
   y: number;
   width: number;
   height: number;
+  text: string;
   segments: TextSegment[];
+  lineAligns?: TextAlignment[];
   activeColor: InkColor;
   fontSize: TextBoxFontSize;
   isBold?: boolean;
@@ -124,12 +128,14 @@ export interface ProcessingSettings {
   rotation: RotationAngle;
   inkStrength: number;
   lineThickness: number;
+  edgeTrimPercent: number;
   corners: CornerPoints;
 }
 
 export interface PersistedWhiteboardSettings {
   inkStrength: number;
   lineThickness: number;
+  edgeTrimPercent: number;
   rotation: RotationAngle;
   corners: CornerPoints;
 }
@@ -145,6 +151,7 @@ export const DEFAULT_CORNERS: CornerPoints = [
 
 export const DEFAULT_INK_STRENGTH = 65;
 export const DEFAULT_LINE_THICKNESS = 0;
+export const DEFAULT_EDGE_TRIM_PERCENT = 4.5;
 
 export const DEFAULT_PROCESSING_SETTINGS: ProcessingSettings = {
   colorMode: 'bw',
@@ -152,5 +159,6 @@ export const DEFAULT_PROCESSING_SETTINGS: ProcessingSettings = {
   rotation: 0,
   inkStrength: DEFAULT_INK_STRENGTH,
   lineThickness: DEFAULT_LINE_THICKNESS,
+  edgeTrimPercent: DEFAULT_EDGE_TRIM_PERCENT,
   corners: DEFAULT_CORNERS,
 };

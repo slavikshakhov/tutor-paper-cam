@@ -481,6 +481,7 @@ export function useWhiteboardProcessor({
                   clearMapRef.current,
                   currentSettings.activeInkColor,
                   isMotionFrozen,
+                  currentSettings.edgeTrimPercent,
                 );
 
                 const outputCtx = outputCanvas.getContext('2d');

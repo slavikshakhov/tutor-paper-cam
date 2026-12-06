@@ -25,6 +25,7 @@ export interface ToolbarProps {
   activeInkColor: VirtualInkColor;
   onSelectInkColor: (color: VirtualInkColor) => void;
   onClearPage: () => void;
+  onNewPage: () => void;
   isTextMode: boolean;
   onToggleTextMode: () => void;
   hasTextBoxes: boolean;
@@ -36,10 +37,13 @@ export interface ToolbarProps {
   onChangeInkStrength: (value: number) => void;
   lineThickness: number;
   onChangeLineThickness: (value: number) => void;
+  edgeTrimPercent: number;
+  onChangeEdgeTrimPercent: (value: number) => void;
   isCalibrating: boolean;
   onToggleCalibrate: () => void;
   onResetCorners: () => void;
   onSaveSnapshot: () => void;
+  onSaveLessonPdf: () => void;
   onOpenStudentWindow: () => void;
   slides: readonly SlideItem[];
   slideCount: number;
@@ -75,6 +79,7 @@ export function Toolbar({
   activeInkColor,
   onSelectInkColor,
   onClearPage,
+  onNewPage,
   isTextMode,
   onToggleTextMode,
   hasTextBoxes,
@@ -86,10 +91,13 @@ export function Toolbar({
   onChangeInkStrength,
   lineThickness,
   onChangeLineThickness,
+  edgeTrimPercent,
+  onChangeEdgeTrimPercent,
   isCalibrating,
   onToggleCalibrate,
   onResetCorners,
   onSaveSnapshot,
+  onSaveLessonPdf,
   onOpenStudentWindow,
   slides,
   slideCount,
@@ -297,6 +305,8 @@ export function Toolbar({
               onChangeInkStrength={onChangeInkStrength}
               lineThickness={lineThickness}
               onChangeLineThickness={onChangeLineThickness}
+              edgeTrimPercent={edgeTrimPercent}
+              onChangeEdgeTrimPercent={onChangeEdgeTrimPercent}
             />
 
             <button
@@ -322,9 +332,19 @@ export function Toolbar({
               className="toolbar-btn"
               onClick={onSnapCameraToSlide}
               disabled={!canSnapCamera}
-              title="Capture current processed whiteboard frame and insert after current slide"
+              title="Capture current processed whiteboard frame + text boxes and insert after current slide"
             >
               Snap Camera to Slide
+            </button>
+
+            <button
+              type="button"
+              className="toolbar-btn"
+              onClick={onNewPage}
+              disabled={!canExport}
+              title="Clear live ink, text boxes, and reveal box for a fresh sheet of paper"
+            >
+              New Page
             </button>
 
             <button
@@ -565,6 +585,18 @@ export function Toolbar({
         >
           Save Snapshot PNG
         </button>
+
+        {workspaceMode === 'slides' && (
+          <button
+            type="button"
+            className="toolbar-btn toolbar-btn-primary"
+            onClick={onSaveLessonPdf}
+            disabled={slideCount === 0}
+            title="Export all slides and typed notes into a multi-page PDF"
+          >
+            Save Lesson PDF
+          </button>
+        )}
 
         <button
           type="button"

@@ -478,11 +478,6 @@
   border-color: rgba(37, 99, 235, 0.85);
 }
 
-.textbox-item.has-border {
-  border: 2px solid #0f172a;
-  border-radius: 6px;
-}
-
 .textbox-mini-toolbar {
   position: absolute;
   bottom: calc(100% + 6px);
@@ -591,42 +586,20 @@
   color: #fecaca;
 }
 
-.textbox-editor-wrap {
-  position: relative;
+.textbox-editable {
   width: 100%;
   height: 100%;
+  overflow: auto;
+  outline: none;
   background: rgba(255, 255, 255, 0.96);
   border-radius: 3px;
-  overflow: hidden;
-}
-
-.textbox-mirror {
-  position: absolute;
-  inset: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   line-height: 1.28;
   white-space: pre-wrap;
   word-wrap: break-word;
   overflow-wrap: break-word;
-  pointer-events: none;
-}
-
-.textbox-textarea {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  resize: none;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: transparent;
-  caret-color: #0f172a;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  line-height: 1.28;
-}
-
-.textbox-textarea::selection {
-  background: rgba(37, 99, 235, 0.22);
+  user-select: text;
+  cursor: text;
 }
 
 /* Slide Mode & Segmented Switcher */
@@ -945,4 +918,20 @@
 
 .toast-dismiss-btn:hover {
   color: #ffffff;
+}
+
+.toast-action-btn {
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toast-action-btn:hover {
+  background: #1d4ed8;
 }
