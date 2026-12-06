@@ -1,0 +1,1060 @@
+import type { CV, Mat, MatVector } from '@techstark/opencv-js';
+import {
+  TEXT_BOX_FONT_SIZES,
+  VIRTUAL_INK_PALETTE,
+  type ColorMode,
+  type CornerPoints,
+  type InkColor,
+  type ProcessingSettings,
+  type RotationAngle,
+  type TextBoxAnnotation,
+  type TextSegment,
+  type VirtualInkColor,
+} from '../types/whiteboard';
+
+const CORNER_EPSILON = 1e-4;
+const WARP_INSET_RATIO = 0.015;
+const TARGET_WARP_WIDTH = 1280;
+const TARGET_WARP_HEIGHT = 720;
+const DILATE_KERNEL_SIZE = 7;
+const MEDIAN_BLUR_SIZE = 21;
+const CONTRAST_ALPHA = 2.1;
+const CONTRAST_BETA = -10;
+const PAPER_WHITE_THRESHOLD = 248;
+const ERODE_ACTIVATION_THRESHOLD = 35;
+const STABILITY_FRAME_THRESHOLD = 6;
+const MOTION_DIFF_THRESHOLD = 20;
+const GLOBAL_MOTION_FREEZE_RATIO = 0.015;
+const MAX_INK_BLOB_AREA = 3500;
+const EDGE_ANCHOR_MARGIN_PX = 4;
+const EDGE_TEXT_MAX_BOX_DIM = 90;
+const EDGE_TEXT_MAX_AREA = 1500;
+const BORDER_SUPPRESSION_PX = 6;
+const SKIN_DILATE_KERNEL_SIZE = 7;
+const ADAPTIVE_BLOCK_SIZE = 41;
+const CLAHE_CLIP_LIMIT = 2.0;
+const CLAHE_TILE_SIZE = 8;
+
+function isDefaultCorners(corners: CornerPoints): boolean {
+  const [tl, tr, br, bl] = corners;
+  return (
+    Math.abs(tl.x) < CORNER_EPSILON &&
+    Math.abs(tl.y) < CORNER_EPSILON &&
+    Math.abs(tr.x - 1) < CORNER_EPSILON &&
+    Math.abs(tr.y) < CORNER_EPSILON &&
+    Math.abs(br.x - 1) < CORNER_EPSILON &&
+    Math.abs(br.y - 1) < CORNER_EPSILON &&
+    Math.abs(bl.x) < CORNER_EPSILON &&
+    Math.abs(bl.y - 1) < CORNER_EPSILON
+  );
+}
+
+/**
+ * Applies a 4-point perspective warp to map the calibrated paper quad
+ * to a 1280x720 output frame, slightly overscanning (~1.5%)
+ * so dark desk borders at paper edges are cropped out.
+ */
+export function applyPerspectiveWarp(
+  cv: CV,
+  src: Mat,
+  corners: CornerPoints,
+): Mat {
+  const srcWidth = src.cols;
+  const srcHeight = src.rows;
+  const dstWidth = TARGET_WARP_WIDTH;
+  const dstHeight = TARGET_WARP_HEIGHT;
+
+  if (isDefaultCorners(corners)) {
+    if (srcWidth === dstWidth && srcHeight === dstHeight) {
+      return src.clone();
+    }
+    const resized = new cv.Mat();
+    try {
+      cv.resize(
+        src,
+        resized,
+        new cv.Size(dstWidth, dstHeight),
+        0,
+        0,
+        cv.INTER_LINEAR,
+      );
+      return resized;
+    } catch (error) {
+      resized.delete();
+      throw error;
+    }
+  }
+
+  const insetX = dstWidth * WARP_INSET_RATIO;
+  const insetY = dstHeight * WARP_INSET_RATIO;
+  const [tl, tr, br, bl] = corners;
+
+  const dst = new cv.Mat();
+  let srcTri: Mat | null = null;
+  let dstTri: Mat | null = null;
+  let transformMatrix: Mat | null = null;
+
+  try {
+    srcTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      tl.x * srcWidth,
+      tl.y * srcHeight,
+      tr.x * srcWidth,
+      tr.y * srcHeight,
+      br.x * srcWidth,
+      br.y * srcHeight,
+      bl.x * srcWidth,
+      bl.y * srcHeight,
+    ]);
+
+    dstTri = cv.matFromArray(4, 1, cv.CV_32FC2, [
+      -insetX,
+      -insetY,
+      dstWidth + insetX,
+      -insetY,
+      dstWidth + insetX,
+      dstHeight + insetY,
+      -insetX,
+      dstHeight + insetY,
+    ]);
+
+    transformMatrix = cv.getPerspectiveTransform(srcTri, dstTri);
+    cv.warpPerspective(
+      src,
+      dst,
+      transformMatrix,
+      new cv.Size(dstWidth, dstHeight),
+      cv.INTER_LINEAR,
+      cv.BORDER_CONSTANT,
+      new cv.Scalar(255, 255, 255, 255),
+    );
+
+    return dst;
+  } catch (error) {
+    dst.delete();
+    throw error;
+  } finally {
+    srcTri?.delete();
+    dstTri?.delete();
+    transformMatrix?.delete();
+  }
+}
+
+/**
+ * Builds a 256-entry levels LUT that clips light shadows/sun streaks above
+ * the white point to pure #FFFFFF and stretches/gamma-boosts gray ink toward #000000.
+ */
+function buildLevelsLutArray(inkStrength: number): number[] {
+  const clamped = Math.min(100, Math.max(0, inkStrength));
+  const tStrength = clamped / 100;
+
+  const whitePoint = Math.round(225 - tStrength * 20);
+  const blackPoint = Math.round(tStrength * 145);
+  const gamma = 1.0 + tStrength * 1.4;
+  const range = Math.max(1, whitePoint - blackPoint);
+
+  const lut = new Array<number>(256);
+  for (let i = 0; i < 256; i += 1) {
+    if (i >= whitePoint) {
+      lut[i] = 255;
+    } else if (i <= blackPoint) {
+      lut[i] = 0;
+    } else {
+      const normalized = (i - blackPoint) / range;
+      lut[i] = Math.round(255 * Math.pow(normalized, gamma));
+    }
+  }
+  return lut;
+}
+
+/**
+ * Builds a clean white-background ink mask (0 = ink, 255 = paper):
+ * 1. Normalizes local contrast with CLAHE (clipLimit 2.0, 8x8).
+ * 2. Thresholds with cv.adaptiveThreshold (blockSize 41, C 18..12 via inkStrength, THRESH_BINARY).
+ * 3. Applies cv.erode (3x3 ellipse) only when lineThickness > 0; skips when 0.
+ */
+function buildBinaryInkMask(
+  cv: CV,
+  gray: Mat,
+  output: Mat,
+  inkStrength: number,
+  lineThickness: number,
+): void {
+  const clampedStrength = Math.min(100, Math.max(0, inkStrength));
+  const adaptiveC = Math.round(18 - (clampedStrength / 100) * 6);
+  const clampedThickness = Math.min(100, Math.max(0, lineThickness));
+
+  let clahe: InstanceType<CV['CLAHE']> | null = null;
+  let claheOut: Mat | null = null;
+  let thresholded: Mat | null = null;
+  let erodeKernel: Mat | null = null;
+
+  try {
+    clahe = new cv.CLAHE(
+      CLAHE_CLIP_LIMIT,
+      new cv.Size(CLAHE_TILE_SIZE, CLAHE_TILE_SIZE),
+    );
+    claheOut = new cv.Mat();
+    thresholded = new cv.Mat();
+
+    clahe.apply(gray, claheOut);
+    cv.adaptiveThreshold(
+      claheOut,
+      thresholded,
+      255,
+      cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+      cv.THRESH_BINARY,
+      ADAPTIVE_BLOCK_SIZE,
+      adaptiveC,
+    );
+
+    if (clampedThickness <= 0) {
+      thresholded.copyTo(output);
+    } else {
+      erodeKernel = cv.getStructuringElement(
+        cv.MORPH_ELLIPSE,
+        new cv.Size(3, 3),
+      );
+      cv.erode(thresholded, output, erodeKernel);
+    }
+  } finally {
+    clahe?.delete();
+    claheOut?.delete();
+    thresholded?.delete();
+    erodeKernel?.delete();
+  }
+}
+
+/**
+ * Applies morphological stroke thickness adjustment on a white-paper channel (255 = paper, 0 = ink).
+ */
+function applyLineThickness(
+  cv: CV,
+  channel: Mat,
+  output: Mat,
+  lineThickness: number,
+): void {
+  const clamped = Math.min(5, Math.max(1, Math.round(lineThickness)));
+
+  let gapKernel: Mat | null = null;
+  let gapClosed: Mat | null = null;
+  let thicknessKernel: Mat | null = null;
+
+  try {
+    gapKernel = cv.getStructuringElement(
+      cv.MORPH_ELLIPSE,
+      new cv.Size(3, 3),
+    );
+    gapClosed = new cv.Mat();
+    cv.morphologyEx(channel, gapClosed, cv.MORPH_OPEN, gapKernel);
+
+    if (clamped === 1) {
+      gapClosed.copyTo(output);
+    } else {
+      const kernelSize = Math.min(4, Math.max(2, clamped));
+      thicknessKernel = cv.Mat.ones(kernelSize, kernelSize, cv.CV_8U);
+      cv.erode(gapClosed, output, thicknessKernel);
+    }
+  } finally {
+    gapKernel?.delete();
+    gapClosed?.delete();
+    thicknessKernel?.delete();
+  }
+}
+
+/**
+ * Estimates local paper illumination via morphological dilation + median blur,
+ * subtracts it from the brightness channel, applies a levels/gamma curve,
+ * and adjusts stroke thickness.
+ */
+function enhanceBrightnessChannel(
+  cv: CV,
+  channel: Mat,
+  output: Mat,
+  inkStrength: number,
+  lineThickness: number,
+): void {
+  let kernel: Mat | null = null;
+  let dilated: Mat | null = null;
+  let background: Mat | null = null;
+  let diff: Mat | null = null;
+  let boosted: Mat | null = null;
+  let inverted: Mat | null = null;
+  let lutMat: Mat | null = null;
+  let leveled: Mat | null = null;
+  let erodeKernel: Mat | null = null;
+  let eroded: Mat | null = null;
+  let blended: Mat | null = null;
+
+  try {
+    kernel = cv.getStructuringElement(
+      cv.MORPH_RECT,
+      new cv.Size(DILATE_KERNEL_SIZE, DILATE_KERNEL_SIZE),
+    );
+    dilated = new cv.Mat();
+    background = new cv.Mat();
+    diff = new cv.Mat();
+    boosted = new cv.Mat();
+    inverted = new cv.Mat();
+    leveled = new cv.Mat();
+    blended = new cv.Mat();
+
+    cv.dilate(channel, dilated, kernel);
+    cv.medianBlur(dilated, background, MEDIAN_BLUR_SIZE);
+    cv.absdiff(channel, background, diff);
+
+    diff.convertTo(boosted, cv.CV_8U, CONTRAST_ALPHA, CONTRAST_BETA);
+    cv.bitwise_not(boosted, inverted);
+
+    const lutValues = buildLevelsLutArray(inkStrength);
+    lutMat = cv.matFromArray(1, 256, cv.CV_8U, lutValues);
+    cv.LUT(inverted, lutMat, leveled);
+
+    const clampedStrength = Math.min(100, Math.max(0, inkStrength));
+    if (clampedStrength >= ERODE_ACTIVATION_THRESHOLD) {
+      erodeKernel = cv.Mat.ones(2, 2, cv.CV_8U);
+      eroded = new cv.Mat();
+      cv.erode(leveled, eroded, erodeKernel);
+
+      const erodeWeight = Math.min(
+        1,
+        (clampedStrength - ERODE_ACTIVATION_THRESHOLD) /
+          (100 - ERODE_ACTIVATION_THRESHOLD),
+      );
+      cv.addWeighted(
+        leveled,
+        1 - erodeWeight,
+        eroded,
+        erodeWeight,
+        0,
+        blended,
+      );
+    } else {
+      leveled.copyTo(blended);
+    }
+
+    applyLineThickness(cv, blended, output, lineThickness);
+  } finally {
+    kernel?.delete();
+    dilated?.delete();
+    background?.delete();
+    diff?.delete();
+    boosted?.delete();
+    inverted?.delete();
+    lutMat?.delete();
+    leveled?.delete();
+    erodeKernel?.delete();
+    eroded?.delete();
+    blended?.delete();
+  }
+}
+
+/**
+ * Removes desk shadows and uneven lighting to produce pure #FFFFFF paper with crisp ink.
+ * - 'bw': grayscale luminance enhancement.
+ * - 'color': HSV V-channel-only enhancement so physical red/blue/green pens stay vibrant.
+ */
+export function removeShadowsAndEnhance(
+  cv: CV,
+  src: Mat,
+  colorMode: ColorMode,
+  inkStrength = 65,
+  lineThickness = 2,
+): Mat {
+  const dst = new cv.Mat();
+
+  if (colorMode === 'bw') {
+    let gray: Mat | null = null;
+    let enhanced: Mat | null = null;
+
+    try {
+      gray = new cv.Mat();
+      enhanced = new cv.Mat();
+
+      cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+      enhanceBrightnessChannel(cv, gray, enhanced, inkStrength, lineThickness);
+      cv.cvtColor(enhanced, dst, cv.COLOR_GRAY2RGBA);
+      return dst;
+    } catch (error) {
+      dst.delete();
+      throw error;
+    } finally {
+      gray?.delete();
+      enhanced?.delete();
+    }
+  }
+
+  let bgr: Mat | null = null;
+  let hsv: Mat | null = null;
+  let hsvPlanes: MatVector | null = null;
+  let hChannel: Mat | null = null;
+  let sChannel: Mat | null = null;
+  let vChannel: Mat | null = null;
+  let enhancedV: Mat | null = null;
+  let paperMask: Mat | null = null;
+  let mergedHsv: Mat | null = null;
+  let enhancedBgr: Mat | null = null;
+
+  try {
+    bgr = new cv.Mat();
+    hsv = new cv.Mat();
+    hsvPlanes = new cv.MatVector();
+    enhancedV = new cv.Mat();
+    paperMask = new cv.Mat();
+    mergedHsv = new cv.Mat();
+    enhancedBgr = new cv.Mat();
+
+    cv.cvtColor(src, bgr, cv.COLOR_RGBA2BGR);
+    cv.cvtColor(bgr, hsv, cv.COLOR_BGR2HSV);
+    cv.split(hsv, hsvPlanes);
+
+    hChannel = hsvPlanes.get(0);
+    sChannel = hsvPlanes.get(1);
+    vChannel = hsvPlanes.get(2);
+
+    enhanceBrightnessChannel(
+      cv,
+      vChannel,
+      enhancedV,
+      inkStrength,
+      lineThickness,
+    );
+
+    cv.threshold(
+      enhancedV,
+      paperMask,
+      PAPER_WHITE_THRESHOLD,
+      255,
+      cv.THRESH_BINARY,
+    );
+    sChannel.setTo(new cv.Scalar(0), paperMask);
+
+    hsvPlanes.set(1, sChannel);
+    hsvPlanes.set(2, enhancedV);
+    cv.merge(hsvPlanes, mergedHsv);
+
+    cv.cvtColor(mergedHsv, enhancedBgr, cv.COLOR_HSV2BGR);
+    cv.cvtColor(enhancedBgr, dst, cv.COLOR_BGR2RGBA);
+    return dst;
+  } catch (error) {
+    dst.delete();
+    throw error;
+  } finally {
+    bgr?.delete();
+    hsv?.delete();
+    hChannel?.delete();
+    sChannel?.delete();
+    vChannel?.delete();
+    hsvPlanes?.delete();
+    enhancedV?.delete();
+    paperMask?.delete();
+    mergedHsv?.delete();
+    enhancedBgr?.delete();
+  }
+}
+
+function applyRotation(cv: CV, src: Mat, rotation: RotationAngle): Mat {
+  if (rotation === 0) {
+    return src.clone();
+  }
+
+  const rotated = new cv.Mat();
+  try {
+    if (rotation === 90) {
+      cv.rotate(src, rotated, cv.ROTATE_90_CLOCKWISE);
+    } else if (rotation === 180) {
+      cv.rotate(src, rotated, cv.ROTATE_180);
+    } else {
+      cv.rotate(src, rotated, cv.ROTATE_90_COUNTERCLOCKWISE);
+    }
+    return rotated;
+  } catch (error) {
+    rotated.delete();
+    throw error;
+  }
+}
+
+/**
+ * Full whiteboard frame pipeline for physical color mode:
+ * perspective warp -> 90°-step rotation -> shadow removal & levels.
+ */
+export function processWhiteboardFrame(
+  cv: CV,
+  src: Mat,
+  settings: ProcessingSettings,
+): Mat {
+  let warped: Mat | null = null;
+  let oriented: Mat | null = null;
+
+  try {
+    warped = applyPerspectiveWarp(cv, src, settings.corners);
+    oriented = applyRotation(cv, warped, settings.rotation);
+    return removeShadowsAndEnhance(
+      cv,
+      oriented,
+      settings.colorMode,
+      settings.inkStrength,
+      settings.lineThickness,
+    );
+  } finally {
+    warped?.delete();
+    oriented?.delete();
+  }
+}
+
+export interface WarpedInkFrame {
+  warpedGray: Mat;
+  inkMask: Mat;
+  skinMask: Mat;
+}
+
+/**
+ * Sets the outermost 6px border on all four sides of a white-background mask
+ * (0 = ink, 255 = paper) to 255 (paper) so desk border lines never appear.
+ */
+function suppressBorderMargin(inkMask: Mat, marginPx: number): void {
+  const rows = inkMask.rows;
+  const cols = inkMask.cols;
+  const data = inkMask.data;
+  const clampMarginY = Math.min(marginPx, Math.floor(rows / 2));
+  const clampMarginX = Math.min(marginPx, Math.floor(cols / 2));
+
+  for (let y = 0; y < rows; y += 1) {
+    const rowOffset = y * cols;
+    if (y < clampMarginY || y >= rows - clampMarginY) {
+      data.fill(255, rowOffset, rowOffset + cols);
+    } else {
+      data.fill(255, rowOffset, rowOffset + clampMarginX);
+      data.fill(255, rowOffset + cols - clampMarginX, rowOffset + cols);
+    }
+  }
+}
+
+/**
+ * Builds a dilated HSV warm skin-tone mask (H in [0, 28] or [165, 180], S > 25).
+ */
+function buildDilatedSkinMask(cv: CV, orientedRgba: Mat): Mat {
+  let bgr: Mat | null = null;
+  let hsv: Mat | null = null;
+  let lower1: Mat | null = null;
+  let upper1: Mat | null = null;
+  let lower2: Mat | null = null;
+  let upper2: Mat | null = null;
+  let mask1: Mat | null = null;
+  let mask2: Mat | null = null;
+  let combined: Mat | null = null;
+  let kernel: Mat | null = null;
+  const dilated = new cv.Mat();
+
+  try {
+    const rows = orientedRgba.rows;
+    const cols = orientedRgba.cols;
+
+    bgr = new cv.Mat();
+    hsv = new cv.Mat();
+    cv.cvtColor(orientedRgba, bgr, cv.COLOR_RGBA2BGR);
+    cv.cvtColor(bgr, hsv, cv.COLOR_BGR2HSV);
+
+    lower1 = new cv.Mat(rows, cols, cv.CV_8UC3, [0, 26, 0, 0]);
+    upper1 = new cv.Mat(rows, cols, cv.CV_8UC3, [28, 255, 255, 0]);
+    lower2 = new cv.Mat(rows, cols, cv.CV_8UC3, [165, 26, 0, 0]);
+    upper2 = new cv.Mat(rows, cols, cv.CV_8UC3, [180, 255, 255, 0]);
+
+    mask1 = new cv.Mat();
+    mask2 = new cv.Mat();
+    combined = new cv.Mat();
+
+    cv.inRange(hsv, lower1, upper1, mask1);
+    cv.inRange(hsv, lower2, upper2, mask2);
+    cv.bitwise_or(mask1, mask2, combined);
+
+    kernel = cv.getStructuringElement(
+      cv.MORPH_RECT,
+      new cv.Size(SKIN_DILATE_KERNEL_SIZE, SKIN_DILATE_KERNEL_SIZE),
+    );
+    cv.dilate(combined, dilated, kernel);
+    return dilated;
+  } catch (error) {
+    dilated.delete();
+    throw error;
+  } finally {
+    bgr?.delete();
+    hsv?.delete();
+    lower1?.delete();
+    upper1?.delete();
+    lower2?.delete();
+    upper2?.delete();
+    mask1?.delete();
+    mask2?.delete();
+    combined?.delete();
+    kernel?.delete();
+  }
+}
+
+/**
+ * Extracts the warped/oriented grayscale frame, binary CV_8UC1 ink mask
+ * (255 = ink, 0 = paper) with 6px border suppression, and dilated HSV skin mask.
+ */
+export function extractEnhancedInkMask(
+  cv: CV,
+  src: Mat,
+  settings: ProcessingSettings,
+): WarpedInkFrame {
+  let warped: Mat | null = null;
+  let oriented: Mat | null = null;
+  const warpedGray = new cv.Mat();
+  const inkMask = new cv.Mat();
+  let skinMask: Mat | null = null;
+
+  try {
+    warped = applyPerspectiveWarp(cv, src, settings.corners);
+    oriented = applyRotation(cv, warped, settings.rotation);
+
+    cv.cvtColor(oriented, warpedGray, cv.COLOR_RGBA2GRAY);
+    buildBinaryInkMask(
+      cv,
+      warpedGray,
+      inkMask,
+      settings.inkStrength,
+      settings.lineThickness,
+    );
+
+    skinMask = buildDilatedSkinMask(cv, oriented);
+    inkMask.setTo(new cv.Scalar(255), skinMask);
+    suppressBorderMargin(inkMask, BORDER_SUPPRESSION_PX);
+
+    return { warpedGray, inkMask, skinMask };
+  } catch (error) {
+    warpedGray.delete();
+    inkMask.delete();
+    skinMask?.delete();
+    throw error;
+  } finally {
+    warped?.delete();
+    oriented?.delete();
+  }
+}
+
+/**
+ * Checks whether global frame motion exceeds 1.5% of pixels (e.g. a hand or pen moving),
+ * and updates prevGrayMat with the current warpedGray frame.
+ */
+export function detectGlobalMotionFreeze(
+  cv: CV,
+  warpedGray: Mat,
+  prevGrayMat: Mat | null,
+): boolean {
+  if (
+    !prevGrayMat ||
+    prevGrayMat.rows !== warpedGray.rows ||
+    prevGrayMat.cols !== warpedGray.cols
+  ) {
+    return false;
+  }
+
+  let diff: Mat | null = null;
+  let thresh: Mat | null = null;
+
+  try {
+    diff = new cv.Mat();
+    thresh = new cv.Mat();
+
+    cv.absdiff(warpedGray, prevGrayMat, diff);
+    cv.threshold(
+      diff,
+      thresh,
+      MOTION_DIFF_THRESHOLD,
+      255,
+      cv.THRESH_BINARY,
+    );
+
+    const changedPixels = cv.countNonZero(thresh);
+    const totalPixels = warpedGray.rows * warpedGray.cols;
+    return totalPixels > 0 && changedPixels / totalPixels > GLOBAL_MOTION_FREEZE_RATIO;
+  } finally {
+    diff?.delete();
+    thresh?.delete();
+  }
+}
+
+/**
+ * Creates a pure #FFFFFF RGBA ImageData buffer for persistent virtual ink accumulation.
+ */
+export function createWhiteInkBuffer(width: number, height: number): ImageData {
+  const data = new Uint8ClampedArray(width * height * 4);
+  data.fill(255);
+  return new ImageData(data, width, height);
+}
+
+/**
+ * Resets an existing persistent ink buffer and stability map.
+ */
+export function clearInkBuffer(
+  buffer: ImageData,
+  stabilityMap?: Uint8Array | null,
+): void {
+  buffer.data.fill(255);
+  if (stabilityMap) {
+    stabilityMap.fill(0);
+  }
+}
+
+/**
+ * Self-healing, non-destructive multi-color ink accumulator:
+ * - Pauses stability increments, commits, and self-healing when global motion > 1.5%.
+ * - Rejects edge-anchored arm/wrist contours and excludes HSV skin-tone regions.
+ * - Commits valid ink pixels once stabilityMap[idx] >= 6 frames as solid active color.
+ * - Immediately self-heals false marks back to #FFFFFF when clean white paper (mask === 255) is detected.
+ */
+export function accumulateVirtualInk(
+  cv: CV,
+  inkMaskMat: Mat,
+  skinMaskMat: Mat,
+  persistentBuffer: ImageData,
+  stabilityMap: Uint8Array,
+  activeInkColor: VirtualInkColor,
+  isMotionFrozen: boolean,
+): void {
+  if (isMotionFrozen) {
+    return;
+  }
+
+  const rows = inkMaskMat.rows;
+  const cols = inkMaskMat.cols;
+  const pixelCount = rows * cols;
+  const skinData = skinMaskMat.data;
+  const bufData = persistentBuffer.data;
+  const [targetR, targetG, targetB] = VIRTUAL_INK_PALETTE[activeInkColor].rgb;
+
+  let fgMask: Mat | null = null;
+  let labels: Mat | null = null;
+  let stats: Mat | null = null;
+  let centroids: Mat | null = null;
+
+  try {
+    fgMask = new cv.Mat();
+    labels = new cv.Mat();
+    stats = new cv.Mat();
+    centroids = new cv.Mat();
+
+    // inkMaskMat is white-background (0 = ink, 255 = paper); invert to foreground (255 = ink).
+    cv.threshold(inkMaskMat, fgMask, 127, 255, cv.THRESH_BINARY_INV);
+
+    const numLabels = cv.connectedComponentsWithStats(
+      fgMask,
+      labels,
+      stats,
+      centroids,
+      8,
+      cv.CV_32S,
+    );
+
+    const suppressedLabels = new Uint8Array(numLabels);
+    const borderWThreshold = cols * 0.25;
+    const borderHThreshold = rows * 0.25;
+
+    for (let label = 1; label < numLabels; label += 1) {
+      const area = stats.intAt(label, cv.CC_STAT_AREA);
+      const left = stats.intAt(label, cv.CC_STAT_LEFT);
+      const top = stats.intAt(label, cv.CC_STAT_TOP);
+      const boxW = stats.intAt(label, cv.CC_STAT_WIDTH);
+      const boxH = stats.intAt(label, cv.CC_STAT_HEIGHT);
+
+      const touchesSideOrBottom =
+        left <= EDGE_ANCHOR_MARGIN_PX ||
+        left + boxW >= cols - EDGE_ANCHOR_MARGIN_PX ||
+        top + boxH >= rows - EDGE_ANCHOR_MARGIN_PX;
+      const isLargerThanText =
+        boxW > EDGE_TEXT_MAX_BOX_DIM ||
+        boxH > EDGE_TEXT_MAX_BOX_DIM ||
+        area > EDGE_TEXT_MAX_AREA;
+
+      const touchesAnyBorder =
+        left === 0 ||
+        top === 0 ||
+        left + boxW >= cols ||
+        top + boxH >= rows;
+      const isHugeBorderBlob =
+        touchesAnyBorder &&
+        (boxW * boxH > MAX_INK_BLOB_AREA ||
+          boxW > borderWThreshold ||
+          boxH > borderHThreshold);
+
+      if (
+        area > MAX_INK_BLOB_AREA ||
+        (touchesSideOrBottom && isLargerThanText) ||
+        isHugeBorderBlob
+      ) {
+        suppressedLabels[label] = 1;
+      }
+    }
+
+    const labelData = labels.data32S;
+
+    for (let i = 0; i < pixelCount; i += 1) {
+      const label = labelData[i];
+      const isSkin = skinData[i] > 0;
+      const isSuppressedBlob = label > 0 && suppressedLabels[label] === 1;
+      const isValidInk = label > 0 && !isSuppressedBlob && !isSkin;
+      const isCleanPaper = label === 0 && !isSkin;
+
+      const offset = i * 4;
+
+      if (isCleanPaper) {
+        stabilityMap[i] = 0;
+        // Immediate self-healing: reset any previously stamped false mark back to #FFFFFF.
+        if (
+          bufData[offset] !== 255 ||
+          bufData[offset + 1] !== 255 ||
+          bufData[offset + 2] !== 255
+        ) {
+          bufData[offset] = 255;
+          bufData[offset + 1] = 255;
+          bufData[offset + 2] = 255;
+          bufData[offset + 3] = 255;
+        }
+        continue;
+      }
+
+      if (!isValidInk) {
+        stabilityMap[i] = 0;
+        continue;
+      }
+
+      if (stabilityMap[i] < 255) {
+        stabilityMap[i] += 1;
+      }
+
+      if (stabilityMap[i] < STABILITY_FRAME_THRESHOLD) {
+        continue;
+      }
+
+      // Only paint pixels that are currently pure white background.
+      if (
+        bufData[offset] === 255 &&
+        bufData[offset + 1] === 255 &&
+        bufData[offset + 2] === 255
+      ) {
+        bufData[offset] = targetR;
+        bufData[offset + 1] = targetG;
+        bufData[offset + 2] = targetB;
+        bufData[offset + 3] = 255;
+      }
+    }
+  } finally {
+    fgMask?.delete();
+    labels?.delete();
+    stats?.delete();
+    centroids?.delete();
+  }
+}
+
+interface StyledToken {
+  text: string;
+  color: InkColor;
+}
+
+function wrapSegmentLines(
+  ctx: CanvasRenderingContext2D,
+  segments: readonly TextSegment[],
+  maxWidth: number,
+): StyledToken[][] {
+  const lines: StyledToken[][] = [[]];
+
+  const pushToken = (token: StyledToken): void => {
+    const currentLine = lines[lines.length - 1];
+    const lastToken = currentLine[currentLine.length - 1];
+    if (lastToken && lastToken.color === token.color) {
+      lastToken.text += token.text;
+    } else {
+      currentLine.push({ text: token.text, color: token.color });
+    }
+  };
+
+  const measureLineWidth = (line: readonly StyledToken[]): number => {
+    let total = 0;
+    for (const tok of line) {
+      total += ctx.measureText(tok.text).width;
+    }
+    return total;
+  };
+
+  for (const segment of segments) {
+    const paragraphs = segment.text.split('\n');
+
+    for (let pIndex = 0; pIndex < paragraphs.length; pIndex += 1) {
+      if (pIndex > 0) {
+        lines.push([]);
+      }
+
+      const paragraph = paragraphs[pIndex];
+      if (!paragraph) {
+        continue;
+      }
+
+      // Split keeping whitespace tokens intact so spacing between colored spans is exact.
+      const parts = paragraph.split(/(\s+)/);
+      for (const part of parts) {
+        if (!part) {
+          continue;
+        }
+
+        const isWhitespace = /^\s+$/.test(part);
+        const currentLine = lines[lines.length - 1];
+        const currentWidth = measureLineWidth(currentLine);
+        const partWidth = ctx.measureText(part).width;
+
+        if (isWhitespace) {
+          if (currentLine.length > 0 && currentWidth + partWidth <= maxWidth) {
+            pushToken({ text: part, color: segment.color });
+          }
+          continue;
+        }
+
+        if (currentLine.length > 0 && currentWidth + partWidth <= maxWidth) {
+          pushToken({ text: part, color: segment.color });
+          continue;
+        }
+
+        if (currentLine.length > 0) {
+          lines.push([]);
+        }
+
+        if (partWidth <= maxWidth) {
+          pushToken({ text: part, color: segment.color });
+        } else {
+          // Break oversized single words character-by-character.
+          let chunk = '';
+          for (const char of part) {
+            const candidate = chunk + char;
+            if (ctx.measureText(candidate).width <= maxWidth) {
+              chunk = candidate;
+            } else {
+              if (chunk) {
+                pushToken({ text: chunk, color: segment.color });
+                lines.push([]);
+              }
+              chunk = char;
+            }
+          }
+          if (chunk) {
+            pushToken({ text: chunk, color: segment.color });
+          }
+        }
+      }
+    }
+  }
+
+  return lines;
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const r = Math.min(radius, width / 2, height / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + width - r, y);
+  ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+  ctx.lineTo(x + width, y + height - r);
+  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+  ctx.lineTo(x + r, y + height);
+  ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+/**
+ * Renders multi-color typed TextBoxAnnotation items directly onto the final output canvas
+ * with word wrapping and optional solid 2px rounded callout borders so the Student View
+ * and PNG snapshots match the teacher's styled text.
+ */
+export function renderTextAnnotationsToCanvas(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  textBoxes: readonly TextBoxAnnotation[],
+): void {
+  if (textBoxes.length === 0 || canvasWidth <= 0 || canvasHeight <= 0) {
+    return;
+  }
+
+  const scaleFactor = canvasHeight / TARGET_WARP_HEIGHT;
+
+  for (const box of textBoxes) {
+    const hasContent = box.segments.some((seg) => seg.text.trim().length > 0);
+    if (!hasContent && !box.hasBorder) {
+      continue;
+    }
+
+    const boxX = box.x * canvasWidth;
+    const boxY = box.y * canvasHeight;
+    const boxW = box.width * canvasWidth;
+    const boxH = box.height * canvasHeight;
+
+    if (boxW < 4 || boxH < 4) {
+      continue;
+    }
+
+    const baseFontSize =
+      TEXT_BOX_FONT_SIZES[box.fontSize] ?? TEXT_BOX_FONT_SIZES.md;
+    const scaledFontSize = Math.max(12, Math.round(baseFontSize * scaleFactor));
+    const fontWeight = box.isBold ? 700 : 500;
+    const padding = Math.max(6, Math.round(8 * scaleFactor));
+    const lineHeight = Math.round(scaledFontSize * 1.28);
+    const maxTextWidth = Math.max(8, boxW - padding * 2);
+
+    if (box.hasBorder) {
+      ctx.save();
+      traceRoundedRect(
+        ctx,
+        boxX,
+        boxY,
+        boxW,
+        boxH,
+        Math.round(6 * scaleFactor),
+      );
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = Math.max(1.5, 2 * scaleFactor);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (!hasContent) {
+      continue;
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(boxX, boxY, boxW, boxH);
+    ctx.clip();
+
+    ctx.font = `${fontWeight} ${scaledFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.textBaseline = 'top';
+
+    const wrappedLines = wrapSegmentLines(ctx, box.segments, maxTextWidth);
+    let cursorY = boxY + padding;
+
+    for (const lineTokens of wrappedLines) {
+      if (cursorY > boxY + boxH) {
+        break;
+      }
+
+      let cursorX = boxX + padding;
+      for (const token of lineTokens) {
+        ctx.fillStyle = VIRTUAL_INK_PALETTE[token.color].hex;
+        ctx.fillText(token.text, cursorX, cursorY);
+        cursorX += ctx.measureText(token.text).width;
+      }
+
+      cursorY += lineHeight;
+    }
+
+    ctx.restore();
+  }
+}
