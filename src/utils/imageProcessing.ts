@@ -1219,25 +1219,60 @@ const ID_TO_RGB: ReadonlyArray<readonly [number, number, number]> = [
   VIRTUAL_INK_PALETTE.green.rgb,
 ];
 
+const COLOR_RESET_HYSTERESIS_FRAMES = 8;
+
+function findNearbyColorId(
+  pixelColorMap: Uint8Array,
+  rows: number,
+  cols: number,
+  x: number,
+  y: number,
+): number {
+  const minDy = Math.max(-2, -y);
+  const maxDy = Math.min(2, rows - 1 - y);
+  const minDx = Math.max(-2, -x);
+  const maxDx = Math.min(2, cols - 1 - x);
+
+  for (let dy = minDy; dy <= maxDy; dy += 1) {
+    const rowOffset = (y + dy) * cols;
+    for (let dx = minDx; dx <= maxDx; dx += 1) {
+      if (dx === 0 && dy === 0) {
+        continue;
+      }
+      const neighborId = pixelColorMap[rowOffset + x + dx];
+      if (neighborId > 0) {
+        return neighborId;
+      }
+    }
+  }
+  return 0;
+}
+
 /**
- * Updates the output RGBA buffer with stateless live ink visibility and per-pixel color memory:
- * - Wherever handMaskData > 128: freezes both the output pixel and pixelColorMap[i] at their
- *   previous values so strokes underneath the hand do not flicker or disappear.
+ * Updates the output RGBA buffer with stateless live ink visibility and flicker-resilient
+ * per-pixel color memory:
+ * - Wherever handMaskData > 128: freezes pixelColorMap[i], clearMap[i], and the output RGB pixel
+ *   at their previous values so strokes underneath the hand do not flicker or disappear.
  * - Wherever handMaskData is 0 (unoccluded paper):
- *   - If ink is detected (inkData[i] === 0): assigns activeColorId when pixelColorMap[i] === 0
- *     and renders using the stored color ID (preserving previously drawn colors).
- *   - If paper is white (inkData[i] !== 0): renders pure white #FFFFFF and resets
- *     pixelColorMap[i] = 0 so transient hand/shadow artifacts never stay burned onto the canvas.
+ *   - If ink is detected (inkData[i] === 0): resets clearMap[i] = 0; if pixelColorMap[i] === 0,
+ *     inherits an adjacent committed stroke color (within ±2px) or assigns activeColorId;
+ *     renders using ID_TO_RGB[pixelColorMap[i]].
+ *   - If paper is white (inkData[i] !== 0): immediately renders pure white #FFFFFF so no
+ *     hand/shadow trail remains, and only resets pixelColorMap[i] = 0 after
+ *     COLOR_RESET_HYSTERESIS_FRAMES consecutive white frames so sensor flicker never recolors old ink.
  */
 export function applyHandMaskedInkUpdate(
   inkMaskMat: Mat,
   handMaskData: Uint8ClampedArray | null,
   pixelColorMap: Uint8Array,
+  clearMap: Uint8Array,
   persistentBuffer: ImageData,
   activeInkColor: VirtualInkColor,
   edgeTrimPercent = DEFAULT_EDGE_TRIM_PERCENT,
 ): void {
-  const pixelCount = inkMaskMat.rows * inkMaskMat.cols;
+  const rows = inkMaskMat.rows;
+  const cols = inkMaskMat.cols;
+  const pixelCount = rows * cols;
   const inkData = inkMaskMat.data;
   const bufData = persistentBuffer.data;
   const activeColorId = INK_COLOR_TO_ID[activeInkColor];
@@ -1249,8 +1284,12 @@ export function applyHandMaskedInkUpdate(
     }
 
     if (inkData[i] === 0) {
+      clearMap[i] = 0;
       if (pixelColorMap[i] === 0) {
-        pixelColorMap[i] = activeColorId;
+        const x = i % cols;
+        const y = (i - x) / cols;
+        const nearbyColorId = findNearbyColorId(pixelColorMap, rows, cols, x, y);
+        pixelColorMap[i] = nearbyColorId > 0 ? nearbyColorId : activeColorId;
       }
       const rgb = ID_TO_RGB[pixelColorMap[i]] ?? ID_TO_RGB[activeColorId];
       bufData[offset] = rgb[0];
@@ -1258,7 +1297,11 @@ export function applyHandMaskedInkUpdate(
       bufData[offset + 2] = rgb[2];
       bufData[offset + 3] = 255;
     } else {
-      pixelColorMap[i] = 0;
+      if (clearMap[i] < COLOR_RESET_HYSTERESIS_FRAMES) {
+        clearMap[i] += 1;
+      } else {
+        pixelColorMap[i] = 0;
+      }
       bufData[offset] = 255;
       bufData[offset + 1] = 255;
       bufData[offset + 2] = 255;
@@ -1269,7 +1312,7 @@ export function applyHandMaskedInkUpdate(
   applySafeEdgeMarginToBuffer(
     persistentBuffer,
     pixelColorMap,
-    null,
+    clearMap,
     edgeTrimPercent,
   );
 }

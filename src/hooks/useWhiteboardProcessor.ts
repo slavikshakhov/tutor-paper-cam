@@ -82,6 +82,7 @@ export function useWhiteboardProcessor({
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const persistentInkBufferRef = useRef<ImageData | null>(null);
   const persistentInkColorRef = useRef<Uint8Array | null>(null);
+  const clearMapRef = useRef<Uint8Array | null>(null);
   const handLandmarkerRef = useRef<HandLandmarker | null>(null);
   const handDetectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const handMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -129,9 +130,11 @@ export function useWhiteboardProcessor({
       clearInkBuffer(
         persistentInkBufferRef.current,
         persistentInkColorRef.current,
+        clearMapRef.current,
       );
     } else {
       persistentInkColorRef.current?.fill(0);
+      clearMapRef.current?.fill(0);
     }
 
     const outputCanvas = canvasRef.current;
@@ -461,6 +464,7 @@ export function useWhiteboardProcessor({
                     outH,
                   );
                   persistentInkColorRef.current = new Uint8Array(outW * outH);
+                  clearMapRef.current = new Uint8Array(outW * outH);
                 }
 
                 if (
@@ -468,6 +472,13 @@ export function useWhiteboardProcessor({
                   persistentInkColorRef.current.length !== outW * outH
                 ) {
                   persistentInkColorRef.current = new Uint8Array(outW * outH);
+                }
+
+                if (
+                  !clearMapRef.current ||
+                  clearMapRef.current.length !== outW * outH
+                ) {
+                  clearMapRef.current = new Uint8Array(outW * outH);
                 }
 
                 if (!handDetectCanvasRef.current) {
@@ -508,6 +519,7 @@ export function useWhiteboardProcessor({
                   inkMaskMat,
                   handMaskData,
                   persistentInkColorRef.current,
+                  clearMapRef.current,
                   persistentInkBufferRef.current,
                   currentSettings.activeInkColor,
                   currentSettings.edgeTrimPercent,
