@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import type { HandLandmarker } from '@mediapipe/tasks-vision';
 import type { CV, Mat } from '@techstark/opencv-js';
 import type {
   OpenCvStatus,
@@ -9,10 +10,13 @@ import type {
   WorkspaceMode,
 } from '../types/whiteboard';
 import {
-  accumulateVirtualInk,
+  generateHandOcclusionMask,
+  loadHandLandmarker,
+} from '../utils/handLandmarker';
+import {
+  applyHandMaskedInkUpdate,
   clearInkBuffer,
   createWhiteInkBuffer,
-  detectGlobalMotionFreeze,
   extractEnhancedInkMask,
   processWhiteboardFrame,
   renderSlideToCanvas,
@@ -77,9 +81,11 @@ export function useWhiteboardProcessor({
 
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const persistentInkBufferRef = useRef<ImageData | null>(null);
-  const stabilityMapRef = useRef<Uint8Array | null>(null);
-  const clearMapRef = useRef<Uint8Array | null>(null);
-  const prevGrayMatRef = useRef<Mat | null>(null);
+  const persistentInkColorRef = useRef<Uint8Array | null>(null);
+  const handLandmarkerRef = useRef<HandLandmarker | null>(null);
+  const handDetectCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const handMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastDetectTimestampRef = useRef<number>(0);
 
   const [openCvStatus, setOpenCvStatus] = useState<OpenCvStatus>('loading');
   const [openCvError, setOpenCvError] = useState<string | null>(null);
@@ -122,12 +128,10 @@ export function useWhiteboardProcessor({
     if (persistentInkBufferRef.current) {
       clearInkBuffer(
         persistentInkBufferRef.current,
-        stabilityMapRef.current,
-        clearMapRef.current,
+        persistentInkColorRef.current,
       );
     } else {
-      stabilityMapRef.current?.fill(0);
-      clearMapRef.current?.fill(0);
+      persistentInkColorRef.current?.fill(0);
     }
 
     const outputCanvas = canvasRef.current;
@@ -212,6 +216,18 @@ export function useWhiteboardProcessor({
         setOpenCvError(message);
         setOpenCvStatus('error');
       });
+
+    void loadHandLandmarker().then((landmarker) => {
+      if (!cancelled) {
+        handLandmarkerRef.current = landmarker;
+      }
+    });
+
+    void loadHandLandmarker().then((landmarker) => {
+      if (!cancelled) {
+        handLandmarkerRef.current = landmarker;
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -411,7 +427,7 @@ export function useWhiteboardProcessor({
             let processedMat: Mat | null = null;
             let warpedGrayMat: Mat | null = null;
             let inkMaskMat: Mat | null = null;
-            let skinMaskMat: Mat | null = null;
+            let handDetectRgbaMat: Mat | null = null;
 
             try {
               srcMat = cv.matFromImageData(imageData);
@@ -424,7 +440,7 @@ export function useWhiteboardProcessor({
                 );
                 warpedGrayMat = extracted.warpedGray;
                 inkMaskMat = extracted.inkMask;
-                skinMaskMat = extracted.skinMask;
+                handDetectRgbaMat = extracted.handDetectRgba;
 
                 const outW = inkMaskMat.cols;
                 const outH = inkMaskMat.rows;
@@ -444,43 +460,56 @@ export function useWhiteboardProcessor({
                     outW,
                     outH,
                   );
-                  stabilityMapRef.current = new Uint8Array(outW * outH);
-                  clearMapRef.current = new Uint8Array(outW * outH);
+                  persistentInkColorRef.current = new Uint8Array(outW * outH);
                 }
 
                 if (
-                  !stabilityMapRef.current ||
-                  stabilityMapRef.current.length !== outW * outH
+                  !persistentInkColorRef.current ||
+                  persistentInkColorRef.current.length !== outW * outH
                 ) {
-                  stabilityMapRef.current = new Uint8Array(outW * outH);
+                  persistentInkColorRef.current = new Uint8Array(outW * outH);
                 }
 
-                if (
-                  !clearMapRef.current ||
-                  clearMapRef.current.length !== outW * outH
-                ) {
-                  clearMapRef.current = new Uint8Array(outW * outH);
+                if (!handDetectCanvasRef.current) {
+                  handDetectCanvasRef.current = document.createElement('canvas');
+                }
+                if (!handMaskCanvasRef.current) {
+                  handMaskCanvasRef.current = document.createElement('canvas');
                 }
 
-                const isMotionFrozen = detectGlobalMotionFreeze(
-                  cv,
-                  warpedGrayMat,
-                  prevGrayMatRef.current,
-                );
+                let handMaskData: Uint8ClampedArray | null = null;
+                if (handLandmarkerRef.current && handDetectRgbaMat) {
+                  const detectCanvas = handDetectCanvasRef.current;
+                  const maskCanvas = handMaskCanvasRef.current;
+                  if (
+                    detectCanvas.width !== handDetectRgbaMat.cols ||
+                    detectCanvas.height !== handDetectRgbaMat.rows
+                  ) {
+                    detectCanvas.width = handDetectRgbaMat.cols;
+                    detectCanvas.height = handDetectRgbaMat.rows;
+                  }
+                  cv.imshow(detectCanvas, handDetectRgbaMat);
+                  const detectTs = Math.max(
+                    lastDetectTimestampRef.current + 1,
+                    Math.round(now),
+                  );
+                  lastDetectTimestampRef.current = detectTs;
+                  handMaskData = generateHandOcclusionMask(
+                    handLandmarkerRef.current,
+                    detectCanvas,
+                    maskCanvas,
+                    detectTs,
+                    outW,
+                    outH,
+                  );
+                }
 
-                prevGrayMatRef.current?.delete();
-                prevGrayMatRef.current = warpedGrayMat;
-                warpedGrayMat = null;
-
-                accumulateVirtualInk(
-                  cv,
+                applyHandMaskedInkUpdate(
                   inkMaskMat,
-                  skinMaskMat,
+                  handMaskData,
+                  persistentInkColorRef.current,
                   persistentInkBufferRef.current,
-                  stabilityMapRef.current,
-                  clearMapRef.current,
                   currentSettings.activeInkColor,
-                  isMotionFrozen,
                   currentSettings.edgeTrimPercent,
                 );
 
@@ -586,7 +615,7 @@ export function useWhiteboardProcessor({
               processedMat?.delete();
               warpedGrayMat?.delete();
               inkMaskMat?.delete();
-              skinMaskMat?.delete();
+              handDetectRgbaMat?.delete();
             }
           }
         }
@@ -607,8 +636,6 @@ export function useWhiteboardProcessor({
 
     return () => {
       window.cancelAnimationFrame(animationFrameId);
-      prevGrayMatRef.current?.delete();
-      prevGrayMatRef.current = null;
     };
   }, [
     openCvStatus,

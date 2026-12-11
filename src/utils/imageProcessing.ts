@@ -38,7 +38,6 @@ const EDGE_TEXT_MAX_BOX_DIM = 90;
 const EDGE_TEXT_MAX_AREA = 1500;
 const DEFAULT_EDGE_TRIM_PERCENT = 4.5;
 const HORIZONTAL_TO_VERTICAL_MARGIN_RATIO = 0.6;
-const SKIN_DILATE_KERNEL_SIZE = 7;
 const OCCUPIED_GUARD_KERNEL_SIZE = 7;
 const ADAPTIVE_BLOCK_SIZE = 41;
 const CLAHE_CLIP_LIMIT = 2.0;
@@ -177,9 +176,10 @@ function buildLevelsLutArray(inkStrength: number): number[] {
 
 /**
  * Builds a clean white-background ink mask (0 = ink, 255 = paper):
- * 1. Normalizes local contrast with CLAHE (clipLimit 2.0, 8x8).
- * 2. Thresholds with cv.adaptiveThreshold (blockSize 41, C 18..12 via inkStrength, THRESH_BINARY).
- * 3. Applies cv.erode (3x3 ellipse) only when lineThickness > 0; skips when 0.
+ * 1. Smooths paper grain with a 3x3 medianBlur before CLAHE + adaptiveThreshold.
+ * 2. Thresholds with cv.adaptiveThreshold (blockSize 41, C 22..16 via inkStrength, THRESH_BINARY).
+ * 3. Filters out tiny 1-3 px isolated noise specks via connectedComponentsWithStats.
+ * 4. Applies cv.erode (3x3 ellipse) only when lineThickness > 0; skips when 0.
  */
 function buildBinaryInkMask(
   cv: CV,
@@ -189,15 +189,23 @@ function buildBinaryInkMask(
   lineThickness: number,
 ): void {
   const clampedStrength = Math.min(100, Math.max(0, inkStrength));
-  const adaptiveC = Math.round(18 - (clampedStrength / 100) * 6);
+  const adaptiveC = Math.round(22 - (clampedStrength / 100) * 6);
   const clampedThickness = Math.min(100, Math.max(0, lineThickness));
 
+  let smoothedGray: Mat | null = null;
   let clahe: InstanceType<CV['CLAHE']> | null = null;
   let claheOut: Mat | null = null;
   let thresholded: Mat | null = null;
+  let fgMask: Mat | null = null;
+  let labels: Mat | null = null;
+  let stats: Mat | null = null;
+  let centroids: Mat | null = null;
   let erodeKernel: Mat | null = null;
 
   try {
+    smoothedGray = new cv.Mat();
+    cv.medianBlur(gray, smoothedGray, 3);
+
     clahe = new cv.CLAHE(
       CLAHE_CLIP_LIMIT,
       new cv.Size(CLAHE_TILE_SIZE, CLAHE_TILE_SIZE),
@@ -205,7 +213,7 @@ function buildBinaryInkMask(
     claheOut = new cv.Mat();
     thresholded = new cv.Mat();
 
-    clahe.apply(gray, claheOut);
+    clahe.apply(smoothedGray, claheOut);
     cv.adaptiveThreshold(
       claheOut,
       thresholded,
@@ -215,6 +223,40 @@ function buildBinaryInkMask(
       ADAPTIVE_BLOCK_SIZE,
       adaptiveC,
     );
+
+    // Filter out tiny 1-3 px isolated noise specks without thinning pen strokes.
+    fgMask = new cv.Mat();
+    labels = new cv.Mat();
+    stats = new cv.Mat();
+    centroids = new cv.Mat();
+    cv.threshold(thresholded, fgMask, 127, 255, cv.THRESH_BINARY_INV);
+    const numLabels = cv.connectedComponentsWithStats(
+      fgMask,
+      labels,
+      stats,
+      centroids,
+      8,
+      cv.CV_32S,
+    );
+
+    const removeLabel = new Uint8Array(numLabels);
+    const statsData = stats.data32S;
+    for (let label = 1; label < numLabels; label += 1) {
+      const area = statsData[label * 5 + cv.CC_STAT_AREA];
+      if (area <= 3) {
+        removeLabel[label] = 1;
+      }
+    }
+
+    const labelsData = labels.data32S;
+    const threshData = thresholded.data;
+    const pixelCount = thresholded.rows * thresholded.cols;
+    for (let i = 0; i < pixelCount; i += 1) {
+      const label = labelsData[i];
+      if (label > 0 && removeLabel[label] === 1) {
+        threshData[i] = 255;
+      }
+    }
 
     if (clampedThickness <= 0) {
       thresholded.copyTo(output);
@@ -226,9 +268,14 @@ function buildBinaryInkMask(
       cv.erode(thresholded, output, erodeKernel);
     }
   } finally {
+    smoothedGray?.delete();
     clahe?.delete();
     claheOut?.delete();
     thresholded?.delete();
+    fgMask?.delete();
+    labels?.delete();
+    stats?.delete();
+    centroids?.delete();
     erodeKernel?.delete();
   }
 }
@@ -561,7 +608,7 @@ export function processWhiteboardFrame(
 export interface WarpedInkFrame {
   warpedGray: Mat;
   inkMask: Mat;
-  skinMask: Mat;
+  handDetectRgba: Mat;
 }
 
 /**
@@ -598,69 +645,9 @@ function suppressBorderMargin(
 }
 
 /**
- * Builds a dilated HSV warm skin-tone mask (H in [0, 28] or [165, 180], S > 25).
- */
-function buildDilatedSkinMask(cv: CV, orientedRgba: Mat): Mat {
-  let bgr: Mat | null = null;
-  let hsv: Mat | null = null;
-  let lower1: Mat | null = null;
-  let upper1: Mat | null = null;
-  let lower2: Mat | null = null;
-  let upper2: Mat | null = null;
-  let mask1: Mat | null = null;
-  let mask2: Mat | null = null;
-  let combined: Mat | null = null;
-  let kernel: Mat | null = null;
-  const dilated = new cv.Mat();
-
-  try {
-    const rows = orientedRgba.rows;
-    const cols = orientedRgba.cols;
-
-    bgr = new cv.Mat();
-    hsv = new cv.Mat();
-    cv.cvtColor(orientedRgba, bgr, cv.COLOR_RGBA2BGR);
-    cv.cvtColor(bgr, hsv, cv.COLOR_BGR2HSV);
-
-    lower1 = new cv.Mat(rows, cols, cv.CV_8UC3, [0, 26, 0, 0]);
-    upper1 = new cv.Mat(rows, cols, cv.CV_8UC3, [28, 255, 255, 0]);
-    lower2 = new cv.Mat(rows, cols, cv.CV_8UC3, [165, 26, 0, 0]);
-    upper2 = new cv.Mat(rows, cols, cv.CV_8UC3, [180, 255, 255, 0]);
-
-    mask1 = new cv.Mat();
-    mask2 = new cv.Mat();
-    combined = new cv.Mat();
-
-    cv.inRange(hsv, lower1, upper1, mask1);
-    cv.inRange(hsv, lower2, upper2, mask2);
-    cv.bitwise_or(mask1, mask2, combined);
-
-    kernel = cv.getStructuringElement(
-      cv.MORPH_RECT,
-      new cv.Size(SKIN_DILATE_KERNEL_SIZE, SKIN_DILATE_KERNEL_SIZE),
-    );
-    cv.dilate(combined, dilated, kernel);
-    return dilated;
-  } catch (error) {
-    dilated.delete();
-    throw error;
-  } finally {
-    bgr?.delete();
-    hsv?.delete();
-    lower1?.delete();
-    upper1?.delete();
-    lower2?.delete();
-    upper2?.delete();
-    mask1?.delete();
-    mask2?.delete();
-    combined?.delete();
-    kernel?.delete();
-  }
-}
-
-/**
  * Extracts the warped/oriented grayscale frame, binary CV_8UC1 ink mask
- * (255 = ink, 0 = paper) with 6px border suppression, and dilated HSV skin mask.
+ * (255 = ink, 0 = paper) with border suppression, and a lightweight 480px-wide
+ * RGBA mat for MediaPipe hand detection.
  */
 export function extractEnhancedInkMask(
   cv: CV,
@@ -671,7 +658,7 @@ export function extractEnhancedInkMask(
   let oriented: Mat | null = null;
   const warpedGray = new cv.Mat();
   const inkMask = new cv.Mat();
-  let skinMask: Mat | null = null;
+  const handDetectRgba = new cv.Mat();
 
   try {
     warped = applyPerspectiveWarp(cv, src, settings.corners);
@@ -687,15 +674,27 @@ export function extractEnhancedInkMask(
       settings.lineThickness,
     );
 
-    skinMask = buildDilatedSkinMask(cv, oriented);
-    inkMask.setTo(new cv.Scalar(255), skinMask);
     suppressBorderMargin(inkMask, settings.edgeTrimPercent);
 
-    return { warpedGray, inkMask, skinMask };
+    const detectW = Math.min(480, oriented.cols);
+    const detectH = Math.max(
+      1,
+      Math.round((oriented.rows * detectW) / Math.max(1, oriented.cols)),
+    );
+    cv.resize(
+      oriented,
+      handDetectRgba,
+      new cv.Size(detectW, detectH),
+      0,
+      0,
+      cv.INTER_AREA,
+    );
+
+    return { warpedGray, inkMask, handDetectRgba };
   } catch (error) {
     warpedGray.delete();
     inkMask.delete();
-    skinMask?.delete();
+    handDetectRgba.delete();
     throw error;
   } finally {
     warped?.delete();
@@ -1203,6 +1202,113 @@ export function accumulateVirtualInk(
     guardKernel?.delete();
     occupiedGuardMask?.delete();
   }
+}
+
+const INK_COLOR_TO_ID: Record<VirtualInkColor, number> = {
+  black: 1,
+  red: 2,
+  blue: 3,
+  green: 4,
+};
+
+const ID_TO_RGB: ReadonlyArray<readonly [number, number, number]> = [
+  [255, 255, 255],
+  VIRTUAL_INK_PALETTE.black.rgb,
+  VIRTUAL_INK_PALETTE.red.rgb,
+  VIRTUAL_INK_PALETTE.blue.rgb,
+  VIRTUAL_INK_PALETTE.green.rgb,
+];
+
+/**
+ * Updates the output RGBA buffer with stateless live ink visibility and per-pixel color memory:
+ * - Wherever handMaskData > 128: freezes both the output pixel and pixelColorMap[i] at their
+ *   previous values so strokes underneath the hand do not flicker or disappear.
+ * - Wherever handMaskData is 0 (unoccluded paper):
+ *   - If ink is detected (inkData[i] === 0): assigns activeColorId when pixelColorMap[i] === 0
+ *     and renders using the stored color ID (preserving previously drawn colors).
+ *   - If paper is white (inkData[i] !== 0): renders pure white #FFFFFF and resets
+ *     pixelColorMap[i] = 0 so transient hand/shadow artifacts never stay burned onto the canvas.
+ */
+export function applyHandMaskedInkUpdate(
+  inkMaskMat: Mat,
+  handMaskData: Uint8ClampedArray | null,
+  pixelColorMap: Uint8Array,
+  persistentBuffer: ImageData,
+  activeInkColor: VirtualInkColor,
+  edgeTrimPercent = DEFAULT_EDGE_TRIM_PERCENT,
+): void {
+  const pixelCount = inkMaskMat.rows * inkMaskMat.cols;
+  const inkData = inkMaskMat.data;
+  const bufData = persistentBuffer.data;
+  const activeColorId = INK_COLOR_TO_ID[activeInkColor];
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const offset = i * 4;
+    if (handMaskData !== null && handMaskData[offset] > 128) {
+      continue;
+    }
+
+    if (inkData[i] === 0) {
+      if (pixelColorMap[i] === 0) {
+        pixelColorMap[i] = activeColorId;
+      }
+      const rgb = ID_TO_RGB[pixelColorMap[i]] ?? ID_TO_RGB[activeColorId];
+      bufData[offset] = rgb[0];
+      bufData[offset + 1] = rgb[1];
+      bufData[offset + 2] = rgb[2];
+      bufData[offset + 3] = 255;
+    } else {
+      pixelColorMap[i] = 0;
+      bufData[offset] = 255;
+      bufData[offset + 1] = 255;
+      bufData[offset + 2] = 255;
+      bufData[offset + 3] = 255;
+    }
+  }
+
+  applySafeEdgeMarginToBuffer(
+    persistentBuffer,
+    pixelColorMap,
+    null,
+    edgeTrimPercent,
+  );
+}
+
+/**
+ * Renders the binary ink mask directly into an RGBA buffer in the active ink color
+ * with zero temporal delay or hand masking (Live mode).
+ */
+export function renderLiveInkToBuffer(
+  inkMaskMat: Mat,
+  outputBuffer: ImageData,
+  activeInkColor: VirtualInkColor,
+  edgeTrimPercent = DEFAULT_EDGE_TRIM_PERCENT,
+): void {
+  const pixelCount = inkMaskMat.rows * inkMaskMat.cols;
+  const inkData = inkMaskMat.data;
+  const bufData = outputBuffer.data;
+  const [targetR, targetG, targetB] = VIRTUAL_INK_PALETTE[activeInkColor].rgb;
+
+  for (let i = 0; i < pixelCount; i += 1) {
+    const offset = i * 4;
+    if (inkData[i] === 0) {
+      bufData[offset] = targetR;
+      bufData[offset + 1] = targetG;
+      bufData[offset + 2] = targetB;
+    } else {
+      bufData[offset] = 255;
+      bufData[offset + 1] = 255;
+      bufData[offset + 2] = 255;
+    }
+    bufData[offset + 3] = 255;
+  }
+
+  applySafeEdgeMarginToBuffer(
+    outputBuffer,
+    null,
+    null,
+    edgeTrimPercent,
+  );
 }
 
 interface StyledToken {
